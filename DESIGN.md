@@ -1,0 +1,149 @@
+# DESIGN
+
+`reap` is a single binary crate that installs and updates executables from
+forge release pages.
+
+## modules
+
+- `cli` -- clap definitions for the command line.
+- `commands` -- the command handlers (query, install, update, list, info,
+  reintegrate, uninstall) plus the confirmation/dry-run gate, asset selection,
+  and package naming.
+- `forge` -- url normalization/parsing, forge detection, the release api clients
+  (latest, by-tag, list), asset and direct downloads (with a tty progress
+  indicator).
+- `archive` -- extracting `.tar.*`/`.zip` assets and locating the single binary.
+- `state` -- the on-disk record of installed packages and their parameters.
+- `desktop` -- appimage launcher extraction and installation/removal.
+- `config` -- resolution of xdg paths.
+- `util` -- small pure helpers (timestamps, sizes, tilde expansion, chmod).
+
+## forges
+
+urls are normalized first (a bare `github.com/owner/repo` gains an `https://`
+scheme). a repository url is parsed into `forge`, `host`, `owner`, and `name`;
+the forge is detected from the host (github.com, codeberg.org/gitea/forgejo,
+gitlab) and can be overridden with `--forge` for self-hosted instances. owner
+keeps gitlab subgroups joined by '/'. a release url
+(`.../releases/tag/<tag>`, gitlab `.../-/releases/<tag>`, or
+`.../releases/latest`) additionally yields a tag.
+
+each forge resolves a release into a normalized
+`Release { tag, assets: [{ name, url, size }] }`, and exposes latest, by-tag, and
+list-all operations:
+
+- github and gitea share `/repos/{owner}/{name}/releases{,/latest,/tags/<t>}`.
+- gitlab uses `/projects/{id}/releases{,/<t>}` with `assets.links`, where the
+  project id is the percent-encoded `owner/name`.
+
+`query` uses these: a repo url lists releases (marking the latest), a release url
+lists that release's assets (marking the one selection would pick).
+
+api base urls are overridable via `REAP_GITHUB_API_BASE`,
+`REAP_GITEA_API_BASE`, and `REAP_GITLAB_API_BASE`, which is how the e2e tests
+point the client at a local server. an optional auth token is sent as a bearer
+header: the global `--token` flag wins, otherwise the forge's `GITHUB_TOKEN`,
+`GITEA_TOKEN`, or `GITLAB_TOKEN` environment variable is used. tokens are never
+persisted, so `update` reads them from the flag or environment at run time.
+
+## asset selection
+
+with `-a`, assets are filtered by glob. without it, an asset is dropped unless it
+is plausibly a single-binary install for the host: checksum/signature/doc/metadata
+sidecars (`.sha256`, `.asc`, `.txt`, `.md`, `.yml`, `.blockmap`,
+license/readme/changelog, ...), artifacts for another os (tokens like
+`darwin`/`mac`/`windows` or extensions like `.dmg`/`.msi`, relative to
+`std::env::consts::OS`), distro packages (`.deb`/`.rpm`/`.flatpak`/`.snap`/...),
+and builds tagged with a non-host cpu arch are all excluded. an ambiguous result
+is then narrowed by dropping foreign-arch builds and preferring the host arch;
+an asset with no arch token survives (e.g. an arch-less `Foo-1.2.3.AppImage`).
+only a single remaining asset is accepted; anything else is an error listing the
+candidates.
+
+token matching is word-boundary aware (`contains_token`), so `mac` matches
+`App-mac.zip` but not `macchanger`, and `arm` does not match `armv7l`. this makes
+`reap install <url>` work for messy real-world releases (electron-builder,
+cargo-dist, goreleaser); the cases are pinned in unit tests in `commands`.
+
+an asset is treated as an appimage (for default launcher integration) when
+`.appimage` appears anywhere in the asset or destination name, which also covers
+appimages delivered inside an archive (`foo.AppImage.tar.gz`).
+
+## install flow
+
+1. parse url -> fetch latest release -> select the asset (see above).
+2. resolve the destination: `-d` file/dir, else `~/.local/bin/<name>`.
+3. print the plan and gate on confirmation (`-y` / `-n`).
+4. fetch the asset, showing a progress indicator on a tty. archives are
+   extracted (shelling out to `tar`/`unzip`) and reduced to their single binary:
+   the `--bin` hint, else the lone executable, else the file matching the
+   package name. `chmod +x` the installed file.
+5. for appimages (unless `--no-desktop`), integrate a launcher and report the
+   paths written.
+6. record all parameters (including the `bin` hint) in the state file.
+
+`update` reconstructs each repo from the stored url and forge, refetches the
+latest release, and re-runs the same install path with the stored match,
+destination, and desktop choice. only packages whose tag changed are touched.
+
+## direct downloads
+
+a url whose host is not a known forge (or a known-forge url pointing straight at
+a release file) is installed directly: reap fetches it once (following
+redirects), takes the filename from `Content-Disposition` or the final url,
+extracts it if it is an archive, and records the package with `direct: true` and
+a version token. the token is a dotted version parsed from the resolved filename
+when one is present (so a url like ledger's `/latest/linux`, which 302-redirects
+to `ledger-live-desktop-4.8.0-...`, records `4.8.0` rather than the opaque
+`ETag`), falling back to the response `ETag`/`Last-Modified`. `update` re-probes
+that token to decide whether to re-fetch; the probe is a `GET` that follows
+redirects but never reads the body (a `HEAD` would not do, since some servers,
+e.g. ledger, redirect `HEAD` to an error page while `GET` reaches the versioned
+file). direct packages carry no forge.
+
+## naming
+
+the package key (also the state-map key and the launcher/icon basename) is
+unique: `--name`, else the destination file's stem, else the repo/archive name;
+on a genuine clash with a different destination, a numeric suffix is appended.
+deriving from the destination keeps same-repo-name forks distinct and gives
+meaningful keys (e.g. `the-via/releases` installed as `via.appimage` -> `via`).
+
+## state
+
+`~/.local/state/reap/state.json` maps the unique key to its full install record:
+url, forge (null for direct), owner, repo, match glob, bin hint, destination,
+installed tag, asset name, `direct`, desktop flag, and the launcher/icon paths
+(so uninstall can clean up). the `info` command prints this record verbatim.
+
+## desktop integration
+
+an appimage is run with `--appimage-extract` inside a throwaway directory. the
+embedded `.desktop` is rewritten so `Exec`/`TryExec` point at the installed
+binary while preserving trailing field codes. the icon is chosen for quality: a
+scalable svg if present, else the highest-resolution png found under
+`usr/share/icons`/`usr/share/pixmaps` (by the `NxN` directory size), falling back
+to the top-level icon and `.DirIcon`. it is copied into
+`~/.local/share/icons/reap/<name>.<ext>` and the launcher's `Icon=` is set to
+that absolute path, which gnome loads and scales directly. this deliberately
+avoids the icon-theme machinery (size-matched directories, `index.theme`, an icon
+cache) -- an absolute-path icon needs none of it. the launcher is
+`reap-<name>.desktop` and `update-desktop-database` is refreshed. integration is
+best-effort: a failure warns but never aborts the install. `reintegrate` removes
+the recorded launcher/icon and rebuilds them, which is how existing installs pick
+up icon improvements. (gnome shell caches rendered icons in memory, so a changed
+icon may need a shell reload to show.)
+
+## paths
+
+xdg defaults, each overridable: binaries in `~/.local/bin` (or `REAP_BIN_DIR`),
+launchers in `$XDG_DATA_HOME/applications`, icons in
+`$XDG_DATA_HOME/icons/reap`, state in `$XDG_STATE_HOME/reap`.
+
+## dependencies
+
+clap (cli), serde/serde_json (state + api json), ureq (http), glob (asset
+matching), anyhow (errors). url encoding and date formatting are implemented
+locally to avoid extra dependencies. archive extraction and desktop integration
+shell out to system tools already expected on a linux desktop (`tar`, `unzip`,
+the appimage runtime, `update-desktop-database`) rather than adding crates.
