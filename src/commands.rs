@@ -986,13 +986,14 @@ fn proceed(flags: &Flags, prompt: &str) -> Result<bool> {
     if flags.yes {
         return Ok(true);
     }
-    print!("{prompt} [y/N] ");
+    print!("{prompt} [Y/n] ");
     io::stdout().flush()?;
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
-    Ok(matches!(
+    // default yes: an empty answer proceeds; only an explicit no declines.
+    Ok(!matches!(
         line.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
+        "n" | "no"
     ))
 }
 

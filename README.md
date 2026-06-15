@@ -100,8 +100,9 @@ packages when the server reports a new `ETag`/`Last-Modified`.
 
 ## confirmation and dry-run
 
-reap asks before changing anything. use `-y` to skip the prompt and `-n` for a
-dry run that reports what would happen:
+reap asks before changing anything; the prompt defaults to yes, so pressing
+enter proceeds and only an explicit `n` declines. use `-y` to skip the prompt
+and `-n` for a dry run that reports what would happen:
 
     reap -y update
     reap -n install -a '*.AppImage' https://github.com/refactoringhq/tolaria

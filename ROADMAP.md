@@ -33,6 +33,7 @@
 [x] list [prefix] filters installed packages by install-path prefix
 [x] tabular list output; drop double-space separators for single space
 [x] direct downloads: version from the redirect destination (install + update check)
+[x] default the confirmation prompt to yes ([Y/n])
 
 [x] rename project rinst -> reap (crate, binary, env vars, paths, docs)
 
