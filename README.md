@@ -7,6 +7,18 @@ for appimage desktop apps it also installs a launcher and icon, gearlever style.
 
 ## install
 
+install the latest release (linux x86_64 or aarch64):
+
+    curl -fsSL https://raw.githubusercontent.com/khimaros/reap/master/install.sh | bash
+
+this downloads a static binary into `~/.local/bin` and registers reap with itself,
+so a later `reap update` keeps it current alongside everything else it manages.
+set `REAP_BIN_DIR` to install elsewhere or `REAP_VERSION` to pin a release:
+
+    curl -fsSL https://raw.githubusercontent.com/khimaros/reap/master/install.sh | REAP_VERSION=v0.1.0 bash
+
+or build from source:
+
     make
     cp target/debug/reap ~/.local/bin/
 

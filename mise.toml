@@ -1,0 +1,4 @@
+# deterministic rust toolchain for builds. the release workflow consumes this
+# via jdx/mise-action so ci and local builds use the same compiler.
+[tools]
+rust = "1.95.0"

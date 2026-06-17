@@ -9,6 +9,9 @@ import sys
 
 REDIRECTS = {
     "/latest/linux": "/assets/ledgerish-3.2.1-x86_64.AppImage",
+    # github's /releases/latest 302s to /releases/tag/<tag>; install.sh reads the
+    # tag from this Location, so the tag page itself need not exist.
+    "/khimaros/reap/releases/latest": "/khimaros/reap/releases/tag/v9.9.9",
 }
 
 

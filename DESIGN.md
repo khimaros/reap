@@ -140,6 +140,29 @@ xdg defaults, each overridable: binaries in `~/.local/bin` (or `REAP_BIN_DIR`),
 launchers in `$XDG_DATA_HOME/applications`, icons in
 `$XDG_DATA_HOME/icons/reap`, state in `$XDG_STATE_HOME/reap`.
 
+## releases
+
+pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`: a `check` job fails
+the release if the tag does not match the `Cargo.toml` version; a `build` matrix
+compiles a static binary natively on each arch (`x86_64-unknown-linux-musl` on an
+x86_64 runner, `aarch64-unknown-linux-musl` on an arm runner) and publishes the
+stripped binary as `reap-<tag>-<target>` plus a `.sha256`; a `release` job uploads
+them to a github release with `gh`. the rust toolchain is pinned in `mise.toml`
+(installed by jdx/mise-action) so ci matches local builds, and `musl-tools`
+supplies the musl c compiler the `ring` dependency needs for a fully static binary.
+asset names use the `reap-<tag>-<target-triple>` convention reap's own selector
+understands (a bare binary is downloaded directly, no extraction), so
+`reap install github.com/khimaros/reap` picks the host build with no `-a`.
+
+`install.sh` is a `curl | bash` bootstrap: it detects the host target, resolves the
+latest tag from the `/releases/latest` redirect (or honors `REAP_VERSION`),
+downloads that binary, then hands off to `reap install github.com/khimaros/reap`
+so the install runs through the normal flow and is recorded in state -- a later
+`reap update` keeps reap itself current. if the hand-off cannot reach the forge it
+falls back to installing the downloaded binary without registration. the
+`REAP_BASE_URL`/`REAP_REPO`/`REAP_VERSION` overrides mirror `REAP_GITHUB_API_BASE`,
+so the e2e suite exercises the whole flow offline.
+
 ## dependencies
 
 clap (cli), serde/serde_json (state + api json), ureq (http), glob (asset

@@ -1,6 +1,10 @@
 # ROADMAP
 
 ```
+[ ] checksum/signature verification of downloaded assets
+[ ] update --check (report available updates without installing)
+[ ] pin/follow a specific release tag instead of latest
+
 [x] basic project scaffolding (cargo, makefile, docs)
 [x] repository url parsing and forge detection
 [x] github/gitea release api client
@@ -34,10 +38,7 @@
 [x] tabular list output; drop double-space separators for single space
 [x] direct downloads: version from the redirect destination (install + update check)
 [x] default the confirmation prompt to yes ([Y/n])
-
 [x] rename project rinst -> reap (crate, binary, env vars, paths, docs)
-
-[ ] checksum/signature verification of downloaded assets
-[ ] update --check (report available updates without installing)
-[ ] pin/follow a specific release tag instead of latest
+[x] automatic github releases on a tagged commit (static musl x86_64 + aarch64)
+[x] curl | bash install script that self-registers reap for `reap update`
 ```

@@ -16,6 +16,7 @@ YELLOW='\033[1;33m'
 NC='\033[0m'
 
 REAP="${REAP:-./target/debug/reap}"
+INSTALL_SH="$(dirname "$0")/../install.sh"
 TEST_DIR="$(mktemp -d /tmp/reap-e2e-XXXXXX)"
 SERVE_ROOT="$TEST_DIR/serve"
 HTTP_LOG="$TEST_DIR/http.log"
@@ -207,6 +208,35 @@ write_monorepo_release() {
     desktop='{ "tag_name": "@acme/desktop@1.0.0", "assets": [ {"name": "monomix-desktop-1.0.0-x86_64.AppImage", "browser_download_url": "http://127.0.0.1:'"$PORT"'/assets/monomix-desktop-1.0.0-x86_64.AppImage", "size": 8} ] }'
     printf '%s\n' "$mobile" > "$rel/latest"
     printf '[%s,%s]\n' "$mobile" "$desktop" > "$rel/index.html"
+}
+
+write_reap_release() {
+    # stage a real reap release so install.sh can bootstrap a binary and then hand
+    # off to `reap install`, which records reap in its own state for `reap update`.
+    # the github-api release lists both musl triples (+ a checksum) so reap's own
+    # selector must pick the host one; the asset is the bare binary.
+    local ver="v9.9.9" host other
+    case "$(uname -m)" in
+        x86_64 | amd64) host=x86_64 ;;
+        aarch64 | arm64) host=aarch64 ;;
+        *) host="$(uname -m)" ;;
+    esac
+    other="aarch64-unknown-linux-musl"
+    [ "$host" = "aarch64" ] && other="x86_64-unknown-linux-musl"
+    host="$host-unknown-linux-musl"
+    local dl="$SERVE_ROOT/khimaros/reap/releases/download/$ver"
+    local api="$SERVE_ROOT/repos/khimaros/reap/releases/latest"
+    mkdir -p "$dl" "$(dirname "$api")"
+    cp "$REAP" "$dl/reap-$ver-$host"
+    sha256sum "$dl/reap-$ver-$host" > "$dl/reap-$ver-$host.sha256"
+    local base="http://127.0.0.1:${PORT}/khimaros/reap/releases/download/$ver"
+    cat > "$api" <<JSON
+{ "tag_name": "$ver", "assets": [
+  {"name": "reap-$ver-$host", "browser_download_url": "$base/reap-$ver-$host", "size": 1},
+  {"name": "reap-$ver-$other", "browser_download_url": "$base/reap-$ver-$other", "size": 1},
+  {"name": "reap-$ver-$host.sha256", "browser_download_url": "$base/reap-$ver-$host.sha256", "size": 1}
+]}
+JSON
 }
 
 start_server() {
@@ -410,6 +440,19 @@ main() {
         "http://127.0.0.1:${PORT}/assets/bigicon-x86_64.AppImage" >/dev/null
     check "png icon installed" '[ -e "$ICONS_DIR/bigicon.png" ]'
     check "launcher Icon is the absolute icon path" 'grep -q "^Icon=$ICONS_DIR/bigicon.png$" "$APPS_DIR/reap-bigicon.desktop"'
+
+    log "install.sh bootstraps reap and self-registers it for updates"
+    write_reap_release
+    ish_bin="$TEST_DIR/installsh"
+    REAP_BASE_URL="http://127.0.0.1:${PORT}" REAP_REPO="khimaros/reap" \
+        REAP_BIN_DIR="$ish_bin" bash "$INSTALL_SH" >/dev/null 2>&1
+    check "install.sh installed the reap binary" '[ -x "$ish_bin/reap" ]'
+    check "installed reap runs" '"$ish_bin/reap" --version >/dev/null 2>&1'
+    check "reap registered itself in state" 'grep -q "\"reap\":" "$STATE_FILE"'
+    check "state records the reap repo url" 'grep -q "github.com/khimaros/reap" "$STATE_FILE"'
+    check "state records the install dest" 'grep -q "installsh/reap" "$STATE_FILE"'
+    out="$("$ish_bin/reap" update -y reap)"
+    check "reap update keeps reap up to date" '[[ "$out" == *"up to date"* ]]'
 
     echo
     log "results: $PASS passed, $FAIL failed"
