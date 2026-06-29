@@ -1,5 +1,42 @@
+use anyhow::Result;
+use glob::Pattern;
+use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+// a name matcher compiled from a user-supplied string. a value delimited by
+// slashes (/.../) is a regex; anything else is a shell-style glob. the regex
+// form lets --asset/--tag anchor (^ $) and alternate (a|b) where globs cannot,
+// e.g. to pick Foo-<version>.AppImage but not Foo-<version>-experimental.AppImage.
+pub enum Matcher {
+    Glob(Pattern),
+    Regex(Regex),
+}
+
+impl Matcher {
+    pub fn parse(pat: &str) -> Result<Self> {
+        Ok(match regex_source(pat) {
+            Some(src) => Matcher::Regex(Regex::new(src)?),
+            None => Matcher::Glob(Pattern::new(pat)?),
+        })
+    }
+
+    pub fn matches(&self, name: &str) -> bool {
+        match self {
+            Matcher::Glob(g) => g.matches(name),
+            Matcher::Regex(r) => r.is_match(name),
+        }
+    }
+}
+
+// a /.../-delimited string selects regex matching; return its inner source. only
+// the outermost slashes are stripped, so inner slashes stay literal (a tag glob
+// like @scope/desktop@* is not delimited and stays a glob).
+fn regex_source(pat: &str) -> Option<&str> {
+    pat.strip_prefix('/')?
+        .strip_suffix('/')
+        .filter(|s| !s.is_empty())
+}
 
 pub fn unix_now() -> u64 {
     SystemTime::now()

@@ -37,6 +37,7 @@ RELEASE_FILE="$SERVE_ROOT/repos/refactoringhq/tolaria/releases/latest"
 TOOL_URL="https://github.com/acme/tool"
 ZIP_URL="https://github.com/acme/ztool"
 WRAP_URL="https://github.com/acme/wrapped"
+QUIET_URL="https://github.com/acme/quiet"
 
 PASS=0
 FAIL=0
@@ -208,6 +209,24 @@ write_monorepo_release() {
     desktop='{ "tag_name": "@acme/desktop@1.0.0", "assets": [ {"name": "monomix-desktop-1.0.0-x86_64.AppImage", "browser_download_url": "http://127.0.0.1:'"$PORT"'/assets/monomix-desktop-1.0.0-x86_64.AppImage", "size": 8} ] }'
     printf '%s\n' "$mobile" > "$rel/latest"
     printf '[%s,%s]\n' "$mobile" "$desktop" > "$rel/index.html"
+}
+
+write_experimental_release() {
+    # two appimages differing only by an -experimental infix, like TryQuiet
+    # releases. a glob (Quiet-*.AppImage) matches both and stays ambiguous; only
+    # an anchored regex can pick the stable build version-independently.
+    local rel="$SERVE_ROOT/repos/acme/quiet/releases/latest"
+    local stable="Quiet-7.4.1-alpha.1.AppImage"
+    local experimental="Quiet-7.4.1-alpha.1-experimental.AppImage"
+    mkdir -p "$(dirname "$rel")" "$SERVE_ROOT/assets"
+    make_appimage "$SERVE_ROOT/assets/$stable"
+    make_appimage "$SERVE_ROOT/assets/$experimental"
+    cat > "$rel" <<JSON
+{ "tag_name": "v7.4.1-alpha.1", "assets": [
+  {"name": "$experimental", "browser_download_url": "http://127.0.0.1:${PORT}/assets/$experimental", "size": 8},
+  {"name": "$stable", "browser_download_url": "http://127.0.0.1:${PORT}/assets/$stable", "size": 8}
+]}
+JSON
 }
 
 write_reap_release() {
@@ -434,6 +453,26 @@ main() {
     check "tagged release installed" '[ -x "$BIN_DIR/monomix.appimage" ]'
     check "tag filter recorded in state" 'grep -q "@acme/desktop@\*" "$STATE_FILE"'
 
+    log "install --tag accepts a /regex/ (inner slashes stay literal)"
+    "$REAP" install -y --name monomixrx --tag '/@acme/desktop@/' \
+        -d "$BIN_DIR/monomixrx.appimage" "https://github.com/acme/monomix" >/dev/null
+    check "regex-tagged release installed" '[ -x "$BIN_DIR/monomixrx.appimage" ]'
+    check "regex tag filter recorded in state" 'grep -qF "/@acme/desktop@/" "$STATE_FILE"'
+
+    log "install -a /regex/ picks the stable appimage over the -experimental one"
+    write_experimental_release
+    if "$REAP" install -y -a 'Quiet-*.AppImage' -d "$BIN_DIR/quiet-glob.appimage" \
+        "$QUIET_URL" >/dev/null 2>&1; then
+        fail "a glob matching both appimages must stay ambiguous"
+    else
+        pass "glob matching both appimages stays ambiguous"
+    fi
+    "$REAP" install -y -a '/Quiet-.*[0-9]\.AppImage$/' -d "$BIN_DIR/quiet.appimage" \
+        "$QUIET_URL" >/dev/null
+    check "regex asset selection installed the stable build" '[ -x "$BIN_DIR/quiet.appimage" ]'
+    check "regex selected the non-experimental asset" 'grep -q "\"asset\": \"Quiet-7.4.1-alpha.1.AppImage\"" "$STATE_FILE"'
+    check_not "experimental build was not selected" 'grep -q "experimental" "$STATE_FILE"'
+
     log "a png-only appimage installs its icon by absolute path"
     make_png_appimage "$SERVE_ROOT/assets/bigicon-x86_64.AppImage"
     "$REAP" install -y -d "$BIN_DIR/bigicon.appimage" \
@@ -447,6 +486,7 @@ main() {
     REAP_BASE_URL="http://127.0.0.1:${PORT}" REAP_REPO="khimaros/reap" \
         REAP_BIN_DIR="$ish_bin" bash "$INSTALL_SH" >/dev/null 2>&1
     check "install.sh installed the reap binary" '[ -x "$ish_bin/reap" ]'
+    check "install.sh added bin dir to PATH in bashrc" 'grep -qF "export PATH=\"$ish_bin:\$PATH\"" "$HOME/.bashrc"'
     check "installed reap runs" '"$ish_bin/reap" --version >/dev/null 2>&1'
     check "reap registered itself in state" 'grep -q "\"reap\":" "$STATE_FILE"'
     check "state records the reap repo url" 'grep -q "github.com/khimaros/reap" "$STATE_FILE"'

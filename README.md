@@ -12,8 +12,10 @@ install the latest release (linux x86_64 or aarch64):
     curl -fsSL https://raw.githubusercontent.com/khimaros/reap/master/install.sh | bash
 
 this downloads a static binary into `~/.local/bin` and registers reap with itself,
-so a later `reap update` keeps it current alongside everything else it manages.
-set `REAP_BIN_DIR` to install elsewhere or `REAP_VERSION` to pin a release:
+so a later `reap update` keeps it current alongside everything else it manages. if
+that directory is not on your `PATH`, the installer adds it to `~/.bashrc`. set
+`REAP_BIN_DIR` to install elsewhere, `REAP_PROFILE` to use a different shell rc, or
+`REAP_VERSION` to pin a release:
 
     curl -fsSL https://raw.githubusercontent.com/khimaros/reap/master/install.sh | REAP_VERSION=v0.1.0 bash
 
@@ -35,6 +37,17 @@ query a specific release url for its assets (the auto-selected one is marked):
 install an asset, selecting it with a glob:
 
     reap install -a 'Tolaria_*_amd64.AppImage' https://github.com/refactoringhq/tolaria
+
+both `--asset` and `--tag` also accept a regex when the value is wrapped in
+slashes (`/.../`), for selections a glob cannot express. for example, a release
+that ships both `Quiet-<version>.AppImage` and `Quiet-<version>-experimental.AppImage`
+is ambiguous to any `Quiet-*.AppImage` glob; an anchored regex picks the stable
+build (its name ends in the version, so a digit precedes the extension):
+
+    reap install -a '/Quiet-.*[0-9]\.AppImage$/' https://github.com/TryQuiet/quiet
+
+note reap uses rust's `regex` crate (no lookaround or backreferences), so anchor
+with `^`/`$` and be specific rather than trying to exclude a substring.
 
 for a monorepo that publishes several release streams, follow one by tag glob
 (reap installs the latest release whose tag matches, not the repo's latest):

@@ -68,11 +68,12 @@ pub enum Cmd {
 pub struct InstallArgs {
     /// repository url, or a direct download url
     pub url: String,
-    /// glob selecting the asset to install, e.g. '*_amd64.AppImage'
+    /// glob (or /regex/) selecting the asset to install, e.g.
+    /// '*_amd64.AppImage' or '/-[0-9]+\.AppImage$/'
     #[arg(short = 'a', long = "asset")]
     pub r#match: Option<String>,
-    /// install the latest release whose tag matches this glob (e.g. 'v*' or
-    /// '@scope/desktop@*'), instead of the forge's latest release
+    /// install the latest release whose tag matches this glob or /regex/ (e.g.
+    /// 'v*' or '@scope/desktop@*'), instead of the forge's latest release
     #[arg(short = 't', long = "tag")]
     pub tag: Option<String>,
     /// name of the binary to install from an archive that contains several files

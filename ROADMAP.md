@@ -4,7 +4,10 @@
 [ ] checksum/signature verification of downloaded assets
 [ ] update --check (report available updates without installing)
 [ ] pin/follow a specific release tag instead of latest
+[ ] multi-binary/data archives: install a whole bundle (several binaries plus
+    data files) from one archive instead of extracting a single binary
 
+[x] install.sh adds the bin dir to ~/.bashrc when it is missing from PATH
 [x] basic project scaffolding (cargo, makefile, docs)
 [x] repository url parsing and forge detection
 [x] github/gitea release api client
@@ -41,4 +44,6 @@
 [x] rename project rinst -> reap (crate, binary, env vars, paths, docs)
 [x] automatic github releases on a tagged commit (static musl x86_64 + aarch64)
 [x] curl | bash install script that self-registers reap for `reap update`
+[x] regex matching for --asset/--tag (/.../-delimited) for selections globs
+    cannot express (e.g. exclude an -experimental build via an anchored regex)
 ```

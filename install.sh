@@ -14,6 +14,7 @@ REPO="${REAP_REPO:-khimaros/reap}"
 BASE_URL="${REAP_BASE_URL:-https://github.com}"
 BIN_DIR="${REAP_BIN_DIR:-$HOME/.local/bin}"
 VERSION="${REAP_VERSION:-}"
+PROFILE="${REAP_PROFILE:-$HOME/.bashrc}"
 
 die() { echo "reap install: $*" >&2; exit 1; }
 
@@ -33,6 +34,25 @@ latest_version() {
         */tag/*) printf '%s\n' "${loc##*/tag/}" ;;
         *) return 1 ;;
     esac
+}
+
+# ensure BIN_DIR is reachable from future shells. when it is absent from the
+# current PATH, append an export to the user's bash profile, skipping the write
+# if the same line is already there so repeated installs do not stack duplicates.
+ensure_path() {
+    case ":$PATH:" in
+        *":$BIN_DIR:"*) return 0 ;;
+    esac
+    local line="export PATH=\"$BIN_DIR:\$PATH\""
+    if [ -f "$PROFILE" ] && grep -qF "$line" "$PROFILE"; then
+        echo "note: $BIN_DIR is not on PATH yet; already added to $PROFILE (restart your shell)" >&2
+        return 0
+    fi
+    {
+        printf '\n# added by reap install.sh\n'
+        printf '%s\n' "$line"
+    } >> "$PROFILE"
+    echo "added $BIN_DIR to PATH in $PROFILE; restart your shell or run: source $PROFILE" >&2
 }
 
 need curl
@@ -79,8 +99,5 @@ fi
 
 echo
 echo "installed reap to $dest"
-case ":$PATH:" in
-    *":$BIN_DIR:"*) ;;
-    *) echo "note: $BIN_DIR is not on PATH; add it to run 'reap'." >&2 ;;
-esac
+ensure_path
 "$dest" --version || true

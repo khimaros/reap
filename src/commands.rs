@@ -136,15 +136,16 @@ fn install(mut args: InstallArgs, flags: &Flags, token: Option<&str>) -> Result<
     Ok(())
 }
 
-// resolve which release to install: the latest whose tag matches the glob (for
-// monorepos that publish several release streams), else the forge's latest.
-fn resolve_release(repo: &Repo, tag_glob: Option<&str>, token: Option<&str>) -> Result<Release> {
-    match tag_glob {
+// resolve which release to install: the latest whose tag matches the pattern
+// (for monorepos that publish several release streams), else the forge's latest.
+fn resolve_release(repo: &Repo, tag_pat: Option<&str>, token: Option<&str>) -> Result<Release> {
+    match tag_pat {
         Some(p) => {
-            let g = glob::Pattern::new(p).with_context(|| format!("invalid tag pattern '{p}'"))?;
+            let m =
+                util::Matcher::parse(p).with_context(|| format!("invalid tag pattern '{p}'"))?;
             forge::list_releases(repo, token)?
                 .into_iter()
-                .find(|r| g.matches(&r.tag))
+                .find(|r| m.matches(&r.tag))
                 .ok_or_else(|| anyhow!("no release tag matched '{p}'"))
         }
         None => forge::latest_release(repo, token),
@@ -740,20 +741,20 @@ fn reintegrate(names: Vec<String>, flags: &Flags) -> Result<()> {
     Ok(())
 }
 
-// pick the single asset to install. with -a, filter by glob; without it, drop
-// everything that is not a single-binary install for this host (checksums, docs,
-// other-os/other-arch artifacts, distro packages). a still-ambiguous set is
-// narrowed by dropping foreign-arch builds and preferring the host arch; only a
-// single remaining asset is accepted.
+// pick the single asset to install. with -a, filter by its matcher (a glob, or
+// a /.../ regex); without it, drop everything that is not a single-binary install
+// for this host (checksums, docs, other-os/other-arch artifacts, distro
+// packages). a still-ambiguous set is narrowed by dropping foreign-arch builds
+// and preferring the host arch; only a single remaining asset is accepted.
 fn select_asset<'a>(assets: &'a [Asset], pat: Option<&str>) -> Result<&'a Asset> {
     if assets.is_empty() {
         bail!("release has no assets");
     }
     let candidates: Vec<&Asset> = match pat {
         Some(p) => {
-            let g =
-                glob::Pattern::new(p).with_context(|| format!("invalid match pattern '{p}'"))?;
-            assets.iter().filter(|a| g.matches(&a.name)).collect()
+            let m =
+                util::Matcher::parse(p).with_context(|| format!("invalid match pattern '{p}'"))?;
+            assets.iter().filter(|a| m.matches(&a.name)).collect()
         }
         None => assets.iter().filter(|a| is_selectable(&a.name)).collect(),
     };

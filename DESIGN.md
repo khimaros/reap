@@ -48,7 +48,10 @@ persisted, so `update` reads them from the flag or environment at run time.
 
 ## asset selection
 
-with `-a`, assets are filtered by glob. without it, an asset is dropped unless it
+with `-a`, assets are filtered by a `util::Matcher`: a `/.../`-delimited value is
+a regex, anything else is a glob (the same matcher backs `--tag`). regex covers
+selections globs cannot, e.g. anchoring with `$` to pick `Foo-<version>.AppImage`
+but not `Foo-<version>-experimental.AppImage`. without `-a`, an asset is dropped unless it
 is plausibly a single-binary install for the host: checksum/signature/doc/metadata
 sidecars (`.sha256`, `.asc`, `.txt`, `.md`, `.yml`, `.blockmap`,
 license/readme/changelog, ...), artifacts for another os (tokens like
@@ -165,8 +168,8 @@ so the e2e suite exercises the whole flow offline.
 
 ## dependencies
 
-clap (cli), serde/serde_json (state + api json), ureq (http), glob (asset
-matching), anyhow (errors). url encoding and date formatting are implemented
+clap (cli), serde/serde_json (state + api json), ureq (http), glob and regex
+(asset/tag matching), anyhow (errors). url encoding and date formatting are implemented
 locally to avoid extra dependencies. archive extraction and desktop integration
 shell out to system tools already expected on a linux desktop (`tar`, `unzip`,
 the appimage runtime, `update-desktop-database`) rather than adding crates.
