@@ -6,8 +6,13 @@ use std::path::Path;
 
 pub const USER_AGENT: &str = concat!("reap/", env!("CARGO_PKG_VERSION"));
 
+// api statuses that reject the client itself: bad token, rate limit (github
+// answers an exhausted unauthenticated quota with 403), or too many requests.
+const REFUSED_STATUSES: [u16; 3] = [401, 403, 429];
+
 // the release forges we know how to query. github and gitea share a release
-// json shape; gitlab uses a different api and asset model.
+// json shape; gitlab uses a different api and asset model; web scrapes links
+// from arbitrary html (or js-rendered) release pages.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, clap::ValueEnum,
 )]
@@ -19,6 +24,8 @@ pub enum Forge {
     GitLab,
     #[value(name = "gitea")]
     Gitea,
+    #[value(name = "web")]
+    Web,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +69,14 @@ pub fn parse_repo(url: &str, forge: Option<Forge>) -> Result<Repo> {
         .split_once("://")
         .map_or(normalized.as_str(), |(_, r)| r);
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let resolved = match forge {
+        Some(f) => f,
+        None => detect_forge(host)?,
+    };
+    if resolved == Forge::Web {
+        return Ok(web_repo(&normalized, host, path));
+    }
+    let path = path.split(['?', '#']).next().unwrap_or(path);
     let segs: Vec<&str> = path
         .trim_matches('/')
         .split('/')
@@ -72,14 +87,11 @@ pub fn parse_repo(url: &str, forge: Option<Forge>) -> Result<Repo> {
     }
     let name = segs[segs.len() - 1].trim_end_matches(".git").to_string();
     let owner = segs[..segs.len() - 1].join("/");
-    let forge = match forge {
-        Some(f) => f,
-        None => detect_forge(host)?,
-    };
+    let host = host.to_string();
     Ok(Repo {
-        url: normalized.clone(),
-        forge,
-        host: host.to_string(),
+        url: normalized,
+        forge: resolved,
+        host,
         owner,
         name,
     })
@@ -94,6 +106,14 @@ pub fn parse_release(url: &str, forge: Option<Forge>) -> Result<(Repo, Option<St
         .split_once("://")
         .map_or(normalized.as_str(), |(_, r)| r);
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let resolved = match forge {
+        Some(f) => f,
+        None => detect_forge(host)?,
+    };
+    if resolved == Forge::Web {
+        return Ok((web_repo(&normalized, host, path), None));
+    }
+    let path = path.split(['?', '#']).next().unwrap_or(path);
     let segs: Vec<&str> = path
         .trim_matches('/')
         .split('/')
@@ -126,20 +146,37 @@ pub fn parse_release(url: &str, forge: Option<Forge>) -> Result<(Repo, Option<St
         .trim_end_matches(".git")
         .to_string();
     let owner = repo_segs[..repo_segs.len() - 1].join("/");
-    let forge = match forge {
-        Some(f) => f,
-        None => detect_forge(host)?,
-    };
+    let host = host.to_string();
     Ok((
         Repo {
-            url: normalized.clone(),
-            forge,
-            host: host.to_string(),
+            url: normalized,
+            forge: resolved,
+            host,
             owner,
             name,
         },
         tag,
     ))
+}
+
+pub fn web_repo(normalized: &str, host: &str, path: &str) -> Repo {
+    let clean = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path)
+        .trim_matches('/');
+    let name = if clean.is_empty() {
+        host.to_string()
+    } else {
+        clean.to_string()
+    };
+    Repo {
+        url: normalized.to_string(),
+        forge: Forge::Web,
+        host: host.to_string(),
+        owner: host.to_string(),
+        name,
+    }
 }
 
 fn detect_forge(host: &str) -> Result<Forge> {
@@ -151,7 +188,7 @@ fn detect_forge(host: &str) -> Result<Forge> {
     } else if h.contains("gitlab") {
         Ok(Forge::GitLab)
     } else {
-        bail!("unknown forge for host '{host}'; pass --forge github|gitlab|gitea")
+        bail!("unknown forge for host '{host}'; pass --forge github|gitlab|gitea|web")
     }
 }
 
@@ -176,6 +213,7 @@ pub fn latest_release(repo: &Repo, token: Option<&str>) -> Result<Release> {
             let t = resolve_token(token, "GITLAB_TOKEN");
             gitlab_latest(repo, t.as_deref())
         }
+        Forge::Web => crate::web::latest_release(&repo.url),
     }
 }
 
@@ -195,6 +233,7 @@ pub fn list_releases(repo: &Repo, token: Option<&str>) -> Result<Vec<Release>> {
             resolve_token(token, "GITEA_TOKEN").as_deref(),
         ),
         Forge::GitLab => gitlab_list(repo, resolve_token(token, "GITLAB_TOKEN").as_deref()),
+        Forge::Web => crate::web::list_releases(&repo.url),
     }
 }
 
@@ -219,6 +258,7 @@ pub fn release_by_tag(repo: &Repo, tag: &str, token: Option<&str>) -> Result<Rel
             resolve_token(token, "GITEA_TOKEN").as_deref(),
         ),
         Forge::GitLab => gitlab_tag(repo, tag, resolve_token(token, "GITLAB_TOKEN").as_deref()),
+        Forge::Web => crate::web::release_by_tag(&repo.url, tag),
     }
 }
 
@@ -300,8 +340,13 @@ pub struct DirectMeta {
     pub version: Option<String>,
 }
 
-// a url is a direct download (not a forge repo) when its host is not a known
-// forge, or when a known-forge url points straight at a release file.
+pub enum Probed {
+    Web { final_url: String, html: String },
+    Direct(DirectMeta),
+}
+
+// a url is not a known forge repo when its host is not a known forge, or when
+// a known-forge url points straight at a release file.
 pub fn is_direct_url(url: &str) -> bool {
     let rest = url.trim().split_once("://").map_or(url, |(_, r)| r);
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -320,6 +365,39 @@ pub fn is_direct_url(url: &str) -> bool {
         || crate::archive::is_archive(&base)
         || base.ends_with(".appimage")
         || base.ends_with(".exe")
+}
+
+// probe a non-forge url in one request: html pages are returned for web
+// release discovery, while binary/archive responses return header metadata
+// without reading the body.
+pub fn probe_url(url: &str) -> Result<Probed> {
+    let resp = ureq::get(url)
+        .set("User-Agent", USER_AGENT)
+        .call()
+        .with_context(|| format!("probing {url}"))?;
+    if crate::web::is_html_content_type(resp.header("Content-Type")) {
+        let final_url = resp.get_url().to_string();
+        let html = resp.into_string().context("reading page body")?;
+        return Ok(Probed::Web { final_url, html });
+    }
+    Ok(Probed::Direct(meta_from_response(&resp)))
+}
+
+// fetch the byte size of an asset url via Content-Length (HEAD first, falling
+// back to an unread GET for servers that reject HEAD). returns None if unknown.
+pub fn probe_size(url: &str) -> Option<u64> {
+    let head = ureq::head(url).set("User-Agent", USER_AGENT).call().ok();
+    if let Some(len) = head.as_ref().and_then(content_length) {
+        return Some(len);
+    }
+    let get = ureq::get(url).set("User-Agent", USER_AGENT).call().ok();
+    get.as_ref().and_then(content_length)
+}
+
+fn content_length(resp: &ureq::Response) -> Option<u64> {
+    resp.header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0)
 }
 
 // resolve the filename and change-detection token, following redirects to see
@@ -371,7 +449,7 @@ fn meta_from_response(resp: &ureq::Response) -> DirectMeta {
 // a redirect destination, so direct downloads record a readable version rather
 // than an opaque etag. returns the first run of digits and dots that contains a
 // dot, skipping arch tokens like "x86_64" and bare extensions.
-fn version_from_filename(name: &str) -> Option<String> {
+pub(crate) fn version_from_filename(name: &str) -> Option<String> {
     name.split(|c: char| !c.is_ascii_digit() && c != '.')
         .map(|run| run.trim_matches('.'))
         .find(|run| run.contains('.'))
@@ -416,6 +494,27 @@ fn gitlab_base(host: &str) -> String {
     std::env::var("REAP_GITLAB_API_BASE").unwrap_or_else(|_| format!("https://{host}/api/v4"))
 }
 
+// a forge api refused us as a client (rate limited or a bad token) rather than
+// anything specific to one package, so every later request would fail too.
+#[derive(Debug)]
+pub struct Refused {
+    pub url: String,
+    pub status: u16,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "forge refused request (status {}, likely rate limited or a bad token): {}\n\
+             supply a token with --token or GITHUB_TOKEN/GITLAB_TOKEN/GITEA_TOKEN",
+            self.status, self.url
+        )
+    }
+}
+
+impl std::error::Error for Refused {}
+
 fn get_json<T: serde::de::DeserializeOwned>(url: &str, token: Option<&str>) -> Result<T> {
     let mut req = ureq::get(url)
         .set("User-Agent", USER_AGENT)
@@ -423,11 +522,17 @@ fn get_json<T: serde::de::DeserializeOwned>(url: &str, token: Option<&str>) -> R
     if let Some(tok) = token {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
-    let body = req
-        .call()
-        .with_context(|| format!("request failed: {url}"))?
-        .into_string()
-        .context("reading response body")?;
+    let resp = req.call().map_err(|e| match e {
+        ureq::Error::Status(status, _) if REFUSED_STATUSES.contains(&status) => {
+            anyhow!(Refused {
+                url: url.to_string(),
+                status,
+            })
+        }
+        ureq::Error::Status(status, _) => anyhow!("request failed (status {status}): {url}"),
+        e => anyhow!(e).context("request failed"),
+    })?;
+    let body = resp.into_string().context("reading response body")?;
     serde_json::from_str(&body).with_context(|| format!("parsing json from {url}"))
 }
 
@@ -590,5 +695,14 @@ mod tests {
         // arch tokens and bare extensions are not versions.
         assert_eq!(v("ledger-x86_64.AppImage"), None);
         assert_eq!(v("tool-linux.AppImage"), None);
+    }
+
+    #[test]
+    fn parses_web_forge_override() {
+        let (repo, tag) =
+            parse_release("https://antigravity.google/releases", Some(Forge::Web)).unwrap();
+        assert_eq!(repo.forge, Forge::Web);
+        assert_eq!(repo.host, "antigravity.google");
+        assert_eq!(tag, None);
     }
 }

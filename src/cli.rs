@@ -79,6 +79,9 @@ pub struct InstallArgs {
     /// name of the binary to install from an archive that contains several files
     #[arg(short = 'b', long = "bin")]
     pub bin: Option<String>,
+    /// install the entire extracted archive as a bundle and symlink the binary
+    #[arg(long)]
+    pub bundle: bool,
     /// destination file or directory (default: ~/.local/bin/<name>)
     #[arg(short = 'd', long = "dest")]
     pub dest: Option<PathBuf>,

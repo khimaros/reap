@@ -5,6 +5,7 @@
 # live, where /latest/linux redirects to ledger-live-desktop-<version>-...).
 import functools
 import http.server
+import os
 import sys
 
 REDIRECTS = {
@@ -30,12 +31,22 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         return True
 
+    def _maybe_status(self):
+        # a sibling "<path>.status" file forces that http status, so tests can
+        # simulate a forge refusing requests (e.g. a 403 rate limit).
+        path = os.path.join(self.directory, self.path.split("?")[0].lstrip("/") + ".status")
+        if not os.path.isfile(path):
+            return False
+        with open(path) as f:
+            self.send_error(int(f.read().strip()))
+        return True
+
     def do_HEAD(self):
-        if not self._maybe_redirect("HEAD"):
+        if not self._maybe_status() and not self._maybe_redirect("HEAD"):
             super().do_HEAD()
 
     def do_GET(self):
-        if not self._maybe_redirect("GET"):
+        if not self._maybe_status() and not self._maybe_redirect("GET"):
             super().do_GET()
 
 

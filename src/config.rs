@@ -42,3 +42,8 @@ pub fn applications_dir() -> Result<PathBuf> {
 pub fn icons_dir() -> Result<PathBuf> {
     Ok(xdg_dir("XDG_DATA_HOME", ".local/share")?.join("icons/reap"))
 }
+
+// multi-resource archive bundles live here, symlinked from their install dest.
+pub fn bundles_dir() -> Result<PathBuf> {
+    Ok(xdg_dir("XDG_DATA_HOME", ".local/share")?.join("reap/bundles"))
+}

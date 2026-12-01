@@ -67,6 +67,17 @@ update everything (or named packages), reusing the original parameters:
     reap update
     reap update tolaria
 
+a package that fails to update (for example because upstream renamed its asset
+so the stored `-a` pattern no longer matches) is reported and skipped; the rest
+still update and reap exits nonzero. a forge refusing requests (status
+401/403/429, usually the unauthenticated github rate limit) aborts the whole
+update instead, since every later request would fail too; supply a token (see
+below) and retry. to fix a renamed asset, reinstall it to the same destination
+with a new pattern:
+
+    reap install -a 'Kelivo-*-x86_64.AppImage' -d ~/AppImages/kelivo.appimage \
+        github.com/Chevey339/kelivo
+
 list installed packages, inspect one in detail, and remove it:
 
     reap list
@@ -89,25 +100,55 @@ the destination filename's stem (so `-d ~/AppImages/poncho_wonky.appimage` is
 `poncho_wonky`), otherwise the repository name. this keeps forks that share a
 repository name distinct; a genuine clash gets a numeric suffix (`name-2`).
 
-## archives and platform selection
+## archives, bundles, and platform selection
 
-assets can be archives that contain a single binary. reap extracts
-`.tar.gz`/`.tgz`/`.tar.xz`/`.tar.bz2`/`.tar.zst`/`.tar` and `.zip` and installs
-the binary inside. an appimage shipped inside a tarball (e.g.
-`foo-x86_64.AppImage.tar.gz`) is unpacked and still gets a desktop launcher:
+assets can be archives that contain a single binary or a full multi-resource
+application bundle (binaries plus shared libraries, data packs, or resource
+directories). reap extracts `.tar.gz`/`.tgz`/`.tar.xz`/`.tar.bz2`/`.tar.zst`/
+`.tar` and `.zip`. single-binary archives extract that binary to `dest`, and an
+appimage shipped inside a tarball (e.g. `foo-x86_64.AppImage.tar.gz`) is
+unpacked and still gets a desktop launcher:
 
     reap install https://github.com/tontinton/maki
 
-with no `-a`, reap ignores assets that are not a single-binary install for your
-host (checksums, signatures, docs, other-os builds like `.dmg`/`.msi`, and
-distro packages like `.deb`/`.rpm`/`.flatpak`) and prefers the one matching your
-arch, so the command above just works. if an archive ships more than one
-executable, name the one to install:
+multi-resource archives are detected automatically (or forced with `--bundle`),
+unpacked into `~/.local/share/reap/bundles/<name>`, and symlinked into `dest`
+(default `~/.local/bin/<name>`). gui desktop bundles (those shipping a
+`.desktop` file or an electron/gecko/qt/gtk runtime) also get a desktop
+launcher and icon automatically (extracted from the bundle, electron
+`app.asar`, or the release page icon; skip with `--no-desktop`). `reap update`
+replaces the bundle atomically, and `reap uninstall` removes both the symlink
+and the bundle directory.
+
+with no `-a`, reap ignores assets that are not a single-binary or bundle
+install for your host (checksums, signatures, docs, other-os builds like
+`.dmg`/`.msi`, and distro packages like `.deb`/`.rpm`/`.flatpak`) and prefers
+the one matching your arch, so the command above just works. if an archive
+ships more than one executable, name the one to install (or its relative path
+inside a bundle):
 
     reap install --bin maki https://github.com/tontinton/maki
 
 tarball extraction uses `tar` and zip extraction uses `unzip`, which must be on
 PATH. fetches show a progress indicator on an interactive terminal.
+
+## web release pages
+
+reap also works with arbitrary web download and release pages (not just git
+forges). when a non-forge url serves html, reap extracts downloadable release
+links, groups them by version, selects the host-matching asset, and remembers
+the page so `reap update` tracks newer releases:
+
+    reap query https://antigravity.google/releases
+    reap install https://antigravity.google/releases
+    reap install https://go.dev/dl/
+    reap install https://ziglang.org/download/
+
+static html listings work directly over http. for pages that render download
+links via javascript (such as `https://antigravity.google/releases`), reap
+falls back to an installed headless chromium/chrome binary (`--dump-dom`). set
+`REAP_BROWSER` to specify a browser path, or `REAP_BROWSER=none` to disable
+browser rendering. pass `--forge web` to force web-page scraping explicitly.
 
 ## direct downloads
 
@@ -171,6 +212,7 @@ disk, so supply one again (via flag or environment) when running `update`.
 ## paths
 
 - binaries: `~/.local/bin` (override with `REAP_BIN_DIR`)
+- bundles: `~/.local/share/reap/bundles`
 - launchers: `~/.local/share/applications`
 - icons: `~/.local/share/icons/reap`
 - state: `~/.local/state/reap/state.json`

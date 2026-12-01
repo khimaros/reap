@@ -1,4 +1,7 @@
-.PHONY: all build check test clean fmt lint precommit
+.PHONY: all build check test clean clean-build clean-intermediates clean-deps fmt lint precommit
+
+# target less the files at the top of each release/ dir
+CLEAN_INTERMEDIATES := target
 
 all: build
 
@@ -12,8 +15,21 @@ test: build
 	cargo test
 	./tests/e2e_cli.sh
 
-clean:
+# cargo's output, which `make build` makes again offline.
+clean-build:
 	cargo clean
+
+# the next build compiles every crate again
+clean-intermediates:
+	for t in $(CLEAN_INTERMEDIATES); do [ ! -d $$t ] || { \
+		find $$t -regextype posix-extended ! -type d ! -name CACHEDIR.TAG \
+			\( -name '*.d' -o ! -regex "$$t/([^/]+/)?release/[^/]+" \) -delete && \
+		find $$t -mindepth 1 -type d -empty -delete; } || exit 1; done
+
+# nothing: crates live in ~/.cargo, shared with other repos.
+clean-deps:
+
+clean: clean-build clean-deps
 
 fmt:
 	cargo fmt

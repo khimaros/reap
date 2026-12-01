@@ -1,10 +1,11 @@
-use crate::archive;
+use crate::archive::{self, ArchiveOpts};
 use crate::cli::{Cli, Cmd, InstallArgs};
 use crate::config;
 use crate::desktop;
-use crate::forge::{self, Asset, Forge, Release, Repo};
+use crate::forge::{self, Asset, DirectMeta, Forge, Probed, Release, Repo};
 use crate::state::{self, Package};
 use crate::util;
+use crate::web;
 use anyhow::{Context, Result, anyhow, bail};
 use std::fs;
 use std::io::{self, Write};
@@ -34,10 +35,25 @@ pub fn run(cli: Cli) -> Result<()> {
 
 // a plain repo url lists releases (marking the latest, which install would use);
 // a release url lists that release's assets (marking the one auto-selected here).
+// non-forge html pages are scraped as web listings; direct file urls error.
 fn query(url: &str, forge: Option<Forge>, token: Option<&str>) -> Result<()> {
     let url = forge::normalize_url(url);
     if forge.is_none() && forge::is_direct_url(&url) {
-        bail!("'{url}' is a direct download url, not a forge repository");
+        return match forge::probe_url(&url)? {
+            Probed::Web { final_url, html } => {
+                let releases = web::releases_from_page(&final_url, &html)?;
+                let repo = forge::parse_repo(&url, Some(Forge::Web))?;
+                query_web_releases(&repo, &releases);
+                Ok(())
+            }
+            Probed::Direct(_) => bail!("'{url}' is a direct download url, not a forge repository"),
+        };
+    }
+    if forge == Some(Forge::Web) {
+        let releases = web::list_releases(&url)?;
+        let repo = forge::parse_repo(&url, Some(Forge::Web))?;
+        query_web_releases(&repo, &releases);
+        return Ok(());
     }
     let (repo, tag) = forge::parse_release(&url, forge)?;
     match tag {
@@ -48,6 +64,31 @@ fn query(url: &str, forge: Option<Forge>, token: Option<&str>) -> Result<()> {
         None => query_releases(&repo, token)?,
     }
     Ok(())
+}
+
+// web pages often expose a single current release (e.g. a download page); show
+// its assets directly so the user can see what install will pick. multi-version
+// indexes list all discovered versions like a forge repository.
+fn query_web_releases(repo: &Repo, releases: &[Release]) {
+    if releases.is_empty() {
+        println!("no releases found");
+        return;
+    }
+    if releases.len() == 1 {
+        query_assets(repo, &releases[0]);
+        return;
+    }
+    let default = releases.first().map(|r| r.tag.as_str());
+    println!("{}/{} ({} releases)", repo.owner, repo.name, releases.len());
+    for r in releases {
+        let marker = if default == Some(r.tag.as_str()) {
+            "*"
+        } else {
+            " "
+        };
+        println!("{marker} {:<28} {} assets", r.tag, r.assets.len());
+    }
+    println!("(* = latest; installed by `reap install`)");
 }
 
 fn query_releases(repo: &Repo, token: Option<&str>) -> Result<()> {
@@ -87,7 +128,11 @@ fn query_assets(repo: &Repo, rel: &Release) {
         } else {
             " "
         };
-        println!("{marker} {:<48} {}", a.name, util::human_size(a.size));
+        if a.size > 0 {
+            println!("{marker} {:<48} {}", a.name, util::human_size(a.size));
+        } else {
+            println!("{marker} {}", a.name);
+        }
     }
     if rel.assets.is_empty() {
         println!("  (no downloadable assets)");
@@ -99,12 +144,45 @@ fn query_assets(repo: &Repo, rel: &Release) {
 fn install(mut args: InstallArgs, flags: &Flags, token: Option<&str>) -> Result<()> {
     args.url = forge::normalize_url(&args.url);
     if args.forge.is_none() && forge::is_direct_url(&args.url) {
-        return install_direct(args, flags);
+        return match forge::probe_url(&args.url) {
+            Ok(Probed::Web { final_url, html }) => {
+                let page_icon = web::extract_page_icon(&final_url, &html);
+                let releases = web::releases_from_page(&final_url, &html)?;
+                let repo = forge::parse_repo(&args.url, Some(Forge::Web))?;
+                let rel = pick_release(releases, args.tag.as_deref())?;
+                install_release(args, flags, repo, rel, page_icon)
+            }
+            Ok(Probed::Direct(meta)) => install_direct(args, flags, meta),
+            Err(_) => install_direct(args, flags, DirectMeta::default()),
+        };
     }
     let repo = forge::parse_repo(&args.url, args.forge)?;
+    let page_icon = (repo.forge == Forge::Web)
+        .then(|| web::fetch_page_icon(&repo.url))
+        .flatten();
     let rel = resolve_release(&repo, args.tag.as_deref(), token)?;
-    let asset = select_asset(&rel.assets, args.r#match.as_deref())?.clone();
-    let pkg = derive_pkg_name(&args, &repo.name);
+    install_release(args, flags, repo, rel, page_icon)
+}
+
+fn install_release(
+    args: InstallArgs,
+    flags: &Flags,
+    repo: Repo,
+    rel: Release,
+    page_icon: Option<String>,
+) -> Result<()> {
+    let mut asset = select_asset(&rel.assets, args.r#match.as_deref())?.clone();
+    if asset.size == 0
+        && let Some(size) = forge::probe_size(&asset.url)
+    {
+        asset.size = size;
+    }
+    let fallback = if repo.forge == Forge::Web {
+        web::asset_pkg_name(&asset.name, &repo.url)
+    } else {
+        repo.name.clone()
+    };
+    let pkg = derive_pkg_name(&args, &fallback);
     let dest = resolve_dest(args.dest.clone(), &pkg, &asset.name, args.bin.as_deref())?;
     let pkg = unique_key(&pkg, &dest)?;
     let want_desktop = decide_desktop(args.desktop, args.no_desktop, &asset.name, &dest);
@@ -116,42 +194,59 @@ fn install(mut args: InstallArgs, flags: &Flags, token: Option<&str>) -> Result<
         &asset,
         &dest,
         want_desktop,
+        args.no_desktop,
         args.bin.as_deref(),
+        args.bundle,
     );
     if !proceed(flags, "proceed with install?")? {
         return Ok(());
     }
-    perform_install(Plan {
+    let installed_tag = perform_install(Plan {
         repo: &repo,
         rel: &rel,
         asset: &asset,
         pkg: &pkg,
+        fallback_name: &fallback,
         dest: &dest,
         desktop: want_desktop,
+        no_desktop: args.no_desktop,
+        page_icon: page_icon.as_deref(),
         match_pat: args.r#match,
         tag_match: args.tag,
         bin: args.bin,
+        bundle: args.bundle,
     })?;
-    println!("installed {pkg} {}", rel.tag);
+    println!("installed {pkg} {installed_tag}");
     Ok(())
+}
+
+fn pick_release(releases: Vec<Release>, tag_pat: Option<&str>) -> Result<Release> {
+    match tag_pat {
+        Some(p) => {
+            let m =
+                util::Matcher::parse(p).with_context(|| format!("invalid tag pattern '{p}'"))?;
+            releases
+                .into_iter()
+                .find(|r| m.matches(&r.tag))
+                .ok_or_else(|| anyhow!("no release tag matched '{p}'"))
+        }
+        None => releases
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("no releases found")),
+    }
 }
 
 // resolve which release to install: the latest whose tag matches the pattern
 // (for monorepos that publish several release streams), else the forge's latest.
 fn resolve_release(repo: &Repo, tag_pat: Option<&str>, token: Option<&str>) -> Result<Release> {
     match tag_pat {
-        Some(p) => {
-            let m =
-                util::Matcher::parse(p).with_context(|| format!("invalid tag pattern '{p}'"))?;
-            forge::list_releases(repo, token)?
-                .into_iter()
-                .find(|r| m.matches(&r.tag))
-                .ok_or_else(|| anyhow!("no release tag matched '{p}'"))
-        }
+        Some(p) => pick_release(forge::list_releases(repo, token)?, Some(p)),
         None => forge::latest_release(repo, token),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_plan(
     pkg: &str,
     repo: &Repo,
@@ -159,27 +254,44 @@ fn print_plan(
     asset: &Asset,
     dest: &Path,
     desktop: bool,
+    no_desktop: bool,
     bin: Option<&str>,
+    bundle: bool,
 ) {
     println!("install {pkg}:");
     println!("  source : {}", repo.url);
     println!("  release: {}", rel.tag);
-    println!(
-        "  asset  : {} ({})",
-        asset.name,
-        util::human_size(asset.size)
-    );
+    if asset.size > 0 {
+        println!(
+            "  asset  : {} ({})",
+            asset.name,
+            util::human_size(asset.size)
+        );
+    } else {
+        println!("  asset  : {}", asset.name);
+    }
     if archive::is_archive(&asset.name) {
+        let mode = if bundle { "bundle" } else { "auto" };
         let what = bin
-            .map(|b| format!("binary '{b}'"))
-            .unwrap_or_else(|| "single binary".into());
+            .map(|b| format!("binary '{b}' ({mode})"))
+            .unwrap_or_else(|| {
+                if bundle {
+                    "bundle".into()
+                } else {
+                    "binary or bundle".into()
+                }
+            });
         println!("  extract: {what}");
     }
     println!("  dest   : {}", dest.display());
-    println!(
-        "  desktop: {}",
-        if desktop { "integrate launcher" } else { "no" }
-    );
+    let desktop_plan = if desktop {
+        "integrate launcher"
+    } else if !no_desktop && archive::is_archive(&asset.name) {
+        "auto (if desktop app)"
+    } else {
+        "no"
+    };
+    println!("  desktop: {desktop_plan}");
 }
 
 // the inputs needed to install or reinstall one package, shared by the install
@@ -189,33 +301,64 @@ struct Plan<'a> {
     rel: &'a Release,
     asset: &'a Asset,
     pkg: &'a str,
+    fallback_name: &'a str,
     dest: &'a Path,
     desktop: bool,
+    no_desktop: bool,
+    page_icon: Option<&'a str>,
     match_pat: Option<String>,
     tag_match: Option<String>,
     bin: Option<String>,
+    bundle: bool,
 }
 
-// fetch the asset (extracting archives down to a single binary), mark it
-// executable, optionally integrate a launcher, then record every parameter so a
-// later `update` can reproduce this exact install.
-fn perform_install(p: Plan) -> Result<()> {
+// fetch the asset (extracting archives into a single binary or bundle), mark
+// executable, optionally integrate a launcher, then record every parameter so
+// a later `update` can reproduce this exact install.
+fn perform_install(p: Plan) -> Result<String> {
     if let Some(parent) = p.dest.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    println!("fetching {} ...", p.asset.name);
-    if archive::is_archive(&p.asset.name) {
-        archive::install_from_archive(
-            &p.asset.url,
-            &p.asset.name,
-            p.dest,
-            p.bin.as_deref(),
-            p.pkg,
-        )?;
+    let prev_bundle = state::load()
+        .ok()
+        .and_then(|s| s.packages.get(p.pkg).and_then(|old| old.bundle_dir.clone()));
+    let tag = if p.repo.forge == Forge::Web && p.rel.tag == "latest" {
+        forge::probe_direct(&p.asset.url)
+            .ok()
+            .and_then(|m| m.version)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| p.rel.tag.clone())
     } else {
+        p.rel.tag.clone()
+    };
+    println!("fetching {} ...", p.asset.name);
+    let bundle_dir = if archive::is_archive(&p.asset.name) {
+        let opts = ArchiveOpts {
+            bin_hint: p.bin.as_deref(),
+            pkg: p.pkg,
+            fallback_name: Some(p.fallback_name),
+            force_bundle: p.bundle,
+        };
+        let installed = archive::install_from_archive(&p.asset.url, &p.asset.name, p.dest, &opts)?;
+        if let Some(dir) = &installed.bundle_dir {
+            println!("  bundle : {}", dir.display());
+        }
+        installed.bundle_dir
+    } else {
+        remove_if_symlink(p.dest);
         forge::download(&p.asset.url, p.dest, &p.asset.name)?;
-    }
-    let (desktop_file, icon_file) = finalize(p.dest, p.pkg, p.desktop)?;
+        None
+    };
+    cleanup_stale_bundle(prev_bundle.as_deref(), bundle_dir.as_deref());
+    let (desktop_file, icon_file) = finalize(
+        p.dest,
+        p.pkg,
+        bundle_dir.as_deref(),
+        p.desktop,
+        p.no_desktop,
+        p.page_icon,
+    )?;
+    let desktop_recorded = p.desktop || desktop_file.is_some();
     save_package(
         p.pkg,
         Package {
@@ -226,26 +369,61 @@ fn perform_install(p: Plan) -> Result<()> {
             r#match: p.match_pat,
             tag_match: p.tag_match,
             dest: path_str(p.dest),
-            tag: p.rel.tag.clone(),
+            tag: tag.clone(),
             asset: p.asset.name.clone(),
             binary: p.bin,
+            bundle: p.bundle || bundle_dir.is_some(),
+            bundle_dir: bundle_dir.as_deref().map(path_str),
             direct: false,
-            desktop: p.desktop,
+            desktop: desktop_recorded,
             desktop_file,
             icon_file,
             installed_at: util::unix_now(),
         },
-    )
+    )?;
+    Ok(tag)
 }
 
-// mark the installed file executable and (optionally) build a launcher; shared
-// by the forge and direct install paths.
+fn remove_if_symlink(p: &Path) {
+    if fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_file(p);
+    }
+}
+
+fn cleanup_stale_bundle(prev: Option<&str>, current: Option<&Path>) {
+    if let Some(old) = prev
+        && current.map(path_str).as_deref() != Some(old)
+    {
+        let _ = fs::remove_dir_all(old);
+    }
+}
+
+// mark the installed binary executable and (optionally) build a launcher;
+// shared by the forge, web, and direct install paths.
 fn finalize(
     dest: &Path,
     pkg: &str,
+    bundle_dir: Option<&Path>,
     want_desktop: bool,
+    no_desktop: bool,
+    page_icon: Option<&str>,
 ) -> Result<(Option<String>, Option<String>)> {
     util::make_executable(dest).with_context(|| format!("chmod +x {}", dest.display()))?;
+    if let Some(dir) = bundle_dir {
+        if no_desktop {
+            return Ok((None, None));
+        }
+        return Ok(integrate_bundle_desktop(
+            dir,
+            dest,
+            pkg,
+            want_desktop,
+            page_icon,
+        ));
+    }
     Ok(if want_desktop {
         integrate_desktop(dest, pkg)
     } else {
@@ -280,9 +458,8 @@ fn unique_key(desired: &str, dest: &Path) -> Result<String> {
 // install straight from a download url (no forge release). the body is fetched
 // once; the resolved filename decides whether to extract an archive, and the
 // version token lets `update` detect changes.
-fn install_direct(args: InstallArgs, flags: &Flags) -> Result<()> {
+fn install_direct(args: InstallArgs, flags: &Flags, probe: DirectMeta) -> Result<()> {
     let url = args.url.clone();
-    let probe = forge::probe_direct(&url).unwrap_or_default();
     let filename = probe
         .filename
         .clone()
@@ -296,11 +473,18 @@ fn install_direct(args: InstallArgs, flags: &Flags) -> Result<()> {
     println!("  source : {url}");
     println!("  file   : {filename}");
     if archive::is_archive(&filename) {
+        let mode = if args.bundle { "bundle" } else { "auto" };
         let what = args
             .bin
             .as_deref()
-            .map(|b| format!("binary '{b}'"))
-            .unwrap_or_else(|| "single binary".into());
+            .map(|b| format!("binary '{b}' ({mode})"))
+            .unwrap_or_else(|| {
+                if args.bundle {
+                    "bundle".into()
+                } else {
+                    "binary or bundle".into()
+                }
+            });
         println!("  extract: {what}");
     }
     println!("  dest   : {}", dest.display());
@@ -315,28 +499,50 @@ fn install_direct(args: InstallArgs, flags: &Flags) -> Result<()> {
     if !proceed(flags, "proceed with install?")? {
         return Ok(());
     }
-    let version = fetch_direct(&url, &dest, &pkg, args.bin.as_deref(), want_desktop)?;
+    let version = fetch_direct(
+        &url,
+        &dest,
+        &pkg,
+        args.bin.as_deref(),
+        args.bundle,
+        want_desktop,
+        args.no_desktop,
+    )?;
     println!("installed {pkg} {version}");
     Ok(())
 }
 
-// download the url to dest (extracting an archive to its binary), integrate a
-// launcher, and record the package. returns the version token for messaging.
+// download the url to dest (extracting an archive to its binary or bundle),
+// integrate a launcher, and record the package. returns the version token.
 fn fetch_direct(
     url: &str,
     dest: &Path,
     pkg: &str,
     bin: Option<&str>,
+    bundle: bool,
     want_desktop: bool,
+    no_desktop: bool,
 ) -> Result<String> {
-    let work = std::env::temp_dir().join(format!("reap-direct-{pkg}-{}", std::process::id()));
+    let prev_bundle = state::load()
+        .ok()
+        .and_then(|s| s.packages.get(pkg).and_then(|old| old.bundle_dir.clone()));
+    let work = archive::work_dir("direct", pkg)?;
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work)?;
-    let placed = place_direct(url, dest, pkg, bin, &work);
+    let placed = place_direct(url, dest, pkg, bin, bundle, &work);
     let _ = fs::remove_dir_all(&work);
-    let (filename, version) = placed?;
+    let (filename, version, bundle_dir) = placed?;
+    cleanup_stale_bundle(prev_bundle.as_deref(), bundle_dir.as_deref());
 
-    let (desktop_file, icon_file) = finalize(dest, pkg, want_desktop)?;
+    let (desktop_file, icon_file) = finalize(
+        dest,
+        pkg,
+        bundle_dir.as_deref(),
+        want_desktop,
+        no_desktop,
+        None,
+    )?;
+    let desktop_recorded = want_desktop || desktop_file.is_some();
     save_package(
         pkg,
         Package {
@@ -350,8 +556,10 @@ fn fetch_direct(
             tag: version.clone(),
             asset: filename,
             binary: bin.map(str::to_string),
+            bundle: bundle || bundle_dir.is_some(),
+            bundle_dir: bundle_dir.as_deref().map(path_str),
             direct: true,
-            desktop: want_desktop,
+            desktop: desktop_recorded,
             desktop_file,
             icon_file,
             installed_at: util::unix_now(),
@@ -365,8 +573,9 @@ fn place_direct(
     dest: &Path,
     pkg: &str,
     bin: Option<&str>,
+    bundle: bool,
     work: &Path,
-) -> Result<(String, String)> {
+) -> Result<(String, String, Option<PathBuf>)> {
     let tmp = work.join("download");
     println!("fetching {url} ...");
     let meta = forge::download_direct(url, &tmp, pkg)?;
@@ -375,21 +584,35 @@ fn place_direct(
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    if archive::is_archive(&filename) {
+    let bundle_dir = if archive::is_archive(&filename) {
         let archive_path = work.join(archive::file_name_of(&filename));
         fs::rename(&tmp, &archive_path)?;
-        archive::install_from_local_archive(&archive_path, dest, bin, pkg)?;
+        let fallback = web::asset_pkg_name(&filename, url);
+        let opts = ArchiveOpts {
+            bin_hint: bin,
+            pkg,
+            fallback_name: Some(&fallback),
+            force_bundle: bundle,
+        };
+        let installed = archive::install_from_local_archive(&archive_path, dest, &opts)?;
+        if let Some(dir) = &installed.bundle_dir {
+            println!("  bundle : {}", dir.display());
+        }
+        installed.bundle_dir
     } else {
+        remove_if_symlink(dest);
         fs::copy(&tmp, dest).with_context(|| format!("installing to {}", dest.display()))?;
-    }
-    Ok((filename, version))
+        None
+    };
+    Ok((filename, version, bundle_dir))
 }
 
 fn direct_pkg_name(args: &InstallArgs, filename: &str) -> String {
-    let fallback = Path::new(filename)
+    let stripped = archive::strip_archive_ext(filename);
+    let fallback = Path::new(stripped)
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or(filename);
+        .unwrap_or(stripped);
     derive_pkg_name(args, fallback)
 }
 
@@ -428,16 +651,7 @@ fn direct_basename(url: &str) -> String {
 // best-effort: a failure here must not abort an otherwise successful install.
 fn integrate_desktop(dest: &Path, pkg: &str) -> (Option<String>, Option<String>) {
     match desktop::integrate(dest, pkg) {
-        Ok(Some(d)) => {
-            println!("  launcher: {}", d.desktop_file.display());
-            if let Some(i) = &d.icon_file {
-                println!("  icon    : {}", i.display());
-            }
-            (
-                Some(path_str(&d.desktop_file)),
-                d.icon_file.as_deref().map(path_str),
-            )
-        }
+        Ok(Some(d)) => report_integrated(d),
         Ok(None) => {
             eprintln!("note: no .desktop entry in appimage; skipping launcher");
             (None, None)
@@ -449,16 +663,46 @@ fn integrate_desktop(dest: &Path, pkg: &str) -> (Option<String>, Option<String>)
     }
 }
 
+fn integrate_bundle_desktop(
+    bundle_dir: &Path,
+    dest: &Path,
+    pkg: &str,
+    force: bool,
+    fallback_icon_url: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    match desktop::integrate_bundle(bundle_dir, dest, pkg, force, fallback_icon_url) {
+        Ok(Some(d)) => report_integrated(d),
+        Ok(None) => (None, None),
+        Err(e) => {
+            eprintln!("warning: desktop integration failed: {e:#}");
+            (None, None)
+        }
+    }
+}
+
+fn report_integrated(d: desktop::Integrated) -> (Option<String>, Option<String>) {
+    println!("  launcher: {}", d.desktop_file.display());
+    if let Some(i) = &d.icon_file {
+        println!("  icon    : {}", i.display());
+    }
+    (
+        Some(path_str(&d.desktop_file)),
+        d.icon_file.as_deref().map(path_str),
+    )
+}
+
 struct UpdatePlan {
     name: String,
     repo: Repo,
     rel: Release,
     asset: Asset,
+    fallback_name: String,
     dest: PathBuf,
     desktop: bool,
     match_pat: Option<String>,
     tag_match: Option<String>,
     bin: Option<String>,
+    bundle: bool,
 }
 
 struct DirectUpdate {
@@ -467,8 +711,18 @@ struct DirectUpdate {
     dest: PathBuf,
     desktop: bool,
     bin: Option<String>,
+    bundle: bool,
 }
 
+enum Update {
+    Forge(Box<UpdatePlan>),
+    Direct(DirectUpdate),
+}
+
+// a failure on one package (a renamed upstream asset, a missing repo) must not
+// block updates to the rest, so each package is planned and applied on its own
+// and failures are reported together at the end. a forge refusing the client
+// (rate limit, bad token) would fail every package alike, so it aborts.
 fn update(names: Vec<String>, flags: &Flags, token: Option<&str>) -> Result<()> {
     let state = state::load()?;
     if state.packages.is_empty() {
@@ -480,74 +734,138 @@ fn update(names: Vec<String>, flags: &Flags, token: Option<&str>) -> Result<()> 
     } else {
         names
     };
-    let mut plans = Vec::new();
-    let mut direct_plans = Vec::new();
+    let mut failed = Vec::new();
+    let mut updates = Vec::new();
     for name in &targets {
-        let pkg = state
+        let planned = state
             .packages
             .get(name)
-            .with_context(|| format!("'{name}' is not installed"))?;
-        if pkg.direct {
-            if direct_up_to_date(pkg) {
-                println!("{name}: up to date");
-                continue;
-            }
-            println!("{name}: update available (direct)");
-            direct_plans.push(DirectUpdate {
-                name: name.clone(),
-                url: pkg.url.clone(),
-                dest: PathBuf::from(&pkg.dest),
-                desktop: pkg.desktop,
-                bin: pkg.binary.clone(),
-            });
-            continue;
+            .with_context(|| format!("'{name}' is not installed"))
+            .and_then(|pkg| plan_update(name, pkg, token));
+        match planned {
+            Ok(Some(u)) => updates.push((name, u)),
+            Ok(None) => {}
+            Err(e) => report_failure(&mut failed, name, e)?,
         }
-        let repo = forge::parse_repo(&pkg.url, pkg.forge)?;
-        let rel = resolve_release(&repo, pkg.tag_match.as_deref(), token)?;
-        if rel.tag == pkg.tag {
-            println!("{name}: up to date ({})", pkg.tag);
-            continue;
-        }
-        let asset = select_asset(&rel.assets, pkg.r#match.as_deref())?.clone();
-        println!("{name}: {} -> {} ({})", pkg.tag, rel.tag, asset.name);
-        plans.push(UpdatePlan {
-            name: name.clone(),
-            repo,
-            rel,
-            asset,
-            dest: PathBuf::from(&pkg.dest),
-            desktop: pkg.desktop,
-            match_pat: pkg.r#match.clone(),
-            tag_match: pkg.tag_match.clone(),
-            bin: pkg.binary.clone(),
-        });
     }
-    if plans.is_empty() && direct_plans.is_empty() {
+    if updates.is_empty() && failed.is_empty() {
         println!("everything up to date");
-        return Ok(());
+    } else if !updates.is_empty() && proceed(flags, "apply updates?")? {
+        for (name, u) in updates {
+            match apply_update(u) {
+                Ok(version) => println!("updated {name} to {version}"),
+                Err(e) => report_failure(&mut failed, name, e)?,
+            }
+        }
     }
-    if !proceed(flags, "apply updates?")? {
-        return Ok(());
-    }
-    for p in plans {
-        perform_install(Plan {
-            repo: &p.repo,
-            rel: &p.rel,
-            asset: &p.asset,
-            pkg: &p.name,
-            dest: &p.dest,
-            desktop: p.desktop,
-            match_pat: p.match_pat,
-            tag_match: p.tag_match,
-            bin: p.bin,
-        })?;
-        println!("updated {} to {}", p.name, p.rel.tag);
-    }
-    for d in direct_plans {
-        let version = fetch_direct(&d.url, &d.dest, &d.name, d.bin.as_deref(), d.desktop)?;
-        println!("updated {} to {}", d.name, version);
+    if !failed.is_empty() {
+        bail!(
+            "{} package(s) failed to update: {}",
+            failed.len(),
+            failed.join(", ")
+        );
     }
     Ok(())
+}
+
+// record a per-package failure, or hand back a fatal one to abort the update.
+fn report_failure(failed: &mut Vec<String>, name: &str, e: anyhow::Error) -> Result<()> {
+    if e.downcast_ref::<forge::Refused>().is_some() {
+        return Err(e);
+    }
+    eprintln!("error: {name}: {e:#}");
+    failed.push(name.to_string());
+    Ok(())
+}
+
+// decide whether a package needs updating, reporting its status. none means it
+// is already current.
+fn plan_update(name: &str, pkg: &Package, token: Option<&str>) -> Result<Option<Update>> {
+    if pkg.direct {
+        if direct_up_to_date(pkg) {
+            println!("{name}: up to date");
+            return Ok(None);
+        }
+        println!("{name}: update available (direct)");
+        return Ok(Some(Update::Direct(DirectUpdate {
+            name: name.to_string(),
+            url: pkg.url.clone(),
+            dest: PathBuf::from(&pkg.dest),
+            desktop: pkg.desktop,
+            bin: pkg.binary.clone(),
+            bundle: pkg.bundle,
+        })));
+    }
+    let repo = forge::parse_repo(&pkg.url, pkg.forge)?;
+    let rel = resolve_release(&repo, pkg.tag_match.as_deref(), token)?;
+    let asset = select_asset(&rel.assets, pkg.r#match.as_deref())?.clone();
+    let effective_tag = if repo.forge == Forge::Web && rel.tag == "latest" {
+        forge::probe_direct(&asset.url)
+            .ok()
+            .and_then(|m| m.version)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| rel.tag.clone())
+    } else {
+        rel.tag.clone()
+    };
+    if effective_tag == pkg.tag {
+        println!("{name}: up to date ({})", pkg.tag);
+        return Ok(None);
+    }
+    let fallback_name = if repo.forge == Forge::Web {
+        web::asset_pkg_name(&asset.name, &repo.url)
+    } else {
+        repo.name.clone()
+    };
+    println!("{name}: {} -> {} ({})", pkg.tag, effective_tag, asset.name);
+    Ok(Some(Update::Forge(Box::new(UpdatePlan {
+        name: name.to_string(),
+        repo,
+        rel,
+        asset,
+        fallback_name,
+        dest: PathBuf::from(&pkg.dest),
+        desktop: pkg.desktop,
+        match_pat: pkg.r#match.clone(),
+        tag_match: pkg.tag_match.clone(),
+        bin: pkg.binary.clone(),
+        bundle: pkg.bundle,
+    }))))
+}
+
+// install a planned update, returning the version now installed.
+fn apply_update(u: Update) -> Result<String> {
+    match u {
+        Update::Forge(p) => {
+            let page_icon = (p.repo.forge == Forge::Web && p.desktop)
+                .then(|| web::fetch_page_icon(&p.repo.url))
+                .flatten();
+            perform_install(Plan {
+                repo: &p.repo,
+                rel: &p.rel,
+                asset: &p.asset,
+                pkg: &p.name,
+                fallback_name: &p.fallback_name,
+                dest: &p.dest,
+                desktop: p.desktop,
+                no_desktop: !p.desktop,
+                page_icon: page_icon.as_deref(),
+                match_pat: p.match_pat,
+                tag_match: p.tag_match,
+                bin: p.bin,
+                bundle: p.bundle,
+            })
+        }
+        Update::Direct(d) => fetch_direct(
+            &d.url,
+            &d.dest,
+            &d.name,
+            d.bin.as_deref(),
+            d.bundle,
+            d.desktop,
+            !d.desktop,
+        ),
+    }
 }
 
 // a direct package is current only when we can read a version token and it
@@ -652,6 +970,9 @@ fn print_package(name: &str, p: &Package) {
     println!("  asset      : {}", p.asset);
     println!("  tag        : {}", p.tag);
     println!("  dest       : {}", p.dest);
+    if let Some(b) = &p.bundle_dir {
+        println!("  bundle     : {b}");
+    }
     println!("  desktop    : {}", p.desktop);
     if let Some(d) = &p.desktop_file {
         println!("  launcher   : {d}");
@@ -674,6 +995,9 @@ fn uninstall(names: Vec<String>, flags: &Flags) -> Result<()> {
         };
         println!("uninstall {name}:");
         println!("  remove : {}", pkg.dest);
+        if let Some(b) = &pkg.bundle_dir {
+            println!("  remove : {b}");
+        }
         if let Some(d) = &pkg.desktop_file {
             println!("  remove : {d}");
         }
@@ -684,6 +1008,9 @@ fn uninstall(names: Vec<String>, flags: &Flags) -> Result<()> {
             continue;
         }
         let _ = fs::remove_file(&pkg.dest);
+        if let Some(b) = &pkg.bundle_dir {
+            let _ = fs::remove_dir_all(b);
+        }
         desktop::remove(pkg.desktop_file.as_deref(), pkg.icon_file.as_deref());
         s.packages.remove(name);
         state::save(&s)?;
@@ -704,14 +1031,20 @@ fn reintegrate(names: Vec<String>, flags: &Flags) -> Result<()> {
     let targets: Vec<String> = if names.is_empty() {
         s.packages
             .iter()
-            .filter(|(_, p)| is_appimage(&p.asset) || p.desktop)
+            .filter(|(_, p)| {
+                is_appimage(&p.asset)
+                    || p.desktop
+                    || p.bundle_dir
+                        .as_deref()
+                        .is_some_and(|d| desktop::is_gui_bundle(Path::new(d)))
+            })
             .map(|(n, _)| n.clone())
             .collect()
     } else {
         names
     };
     if targets.is_empty() {
-        println!("no appimage packages to integrate");
+        println!("no appimage or desktop bundle packages to integrate");
         return Ok(());
     }
     for name in &targets {
@@ -726,7 +1059,15 @@ fn reintegrate(names: Vec<String>, flags: &Flags) -> Result<()> {
         }
         desktop::remove(pkg.desktop_file.as_deref(), pkg.icon_file.as_deref());
         let dest = PathBuf::from(&pkg.dest);
-        let (desktop_file, icon_file) = integrate_desktop(&dest, name);
+        let (desktop_file, icon_file) = match &pkg.bundle_dir {
+            Some(bdir) => {
+                let page_icon = (pkg.forge == Some(Forge::Web))
+                    .then(|| web::fetch_page_icon(&pkg.url))
+                    .flatten();
+                integrate_bundle_desktop(Path::new(bdir), &dest, name, true, page_icon.as_deref())
+            }
+            None => integrate_desktop(&dest, name),
+        };
         let integrated = desktop_file.is_some();
         if let Some(pkg) = s.packages.get_mut(name) {
             pkg.desktop = integrated;
@@ -877,26 +1218,56 @@ fn is_foreign_arch(n: &str) -> bool {
     if host.iter().any(|t| contains_token(n, t)) {
         return false;
     }
-    ALL_ARCH_TOKENS
-        .iter()
-        .any(|t| !host.contains(t) && contains_token(n, t))
+    ALL_ARCH_TOKENS.iter().any(|t| {
+        if host.contains(t) {
+            return false;
+        }
+        // some download pages label 64-bit arm as "linux-arm"; keep it on
+        // aarch64 hosts so it survives when no explicit arm64 build exists.
+        if std::env::consts::ARCH == "aarch64" && *t == "arm" {
+            return false;
+        }
+        contains_token(n, t)
+    })
 }
 
 fn foreign_markers() -> (&'static [&'static str], &'static [&'static str]) {
     match std::env::consts::OS {
         "linux" => (
             &[
-                "darwin", "macos", "mac", "apple", "osx", "windows", "win", "win32", "win64",
+                "darwin",
+                "macos",
+                "mac",
+                "apple",
+                "osx",
+                "windows",
+                "win",
+                "win32",
+                "win64",
                 "android",
+                "freebsd",
+                "openbsd",
+                "netbsd",
+                "dragonfly",
+                "solaris",
+                "illumos",
+                "aix",
+                "plan9",
+                "hurd",
             ],
             &[".dmg", ".pkg", ".exe", ".msi"],
         ),
         "macos" => (
-            &["linux", "windows", "win", "android"],
+            &[
+                "linux", "windows", "win", "android", "freebsd", "openbsd", "netbsd",
+            ],
             &[".exe", ".msi", ".deb", ".rpm", ".appimage"],
         ),
         "windows" => (
-            &["linux", "darwin", "macos", "mac", "apple", "osx", "android"],
+            &[
+                "linux", "darwin", "macos", "mac", "apple", "osx", "android", "freebsd", "openbsd",
+                "netbsd",
+            ],
             &[".dmg", ".pkg", ".deb", ".rpm", ".appimage"],
         ),
         _ => (&[], &[]),
@@ -907,15 +1278,37 @@ fn arch_tokens() -> &'static [&'static str] {
     match std::env::consts::ARCH {
         "x86_64" => &["x86_64", "amd64", "x64"],
         "aarch64" => &["aarch64", "arm64"],
-        "x86" => &["i686", "i386", "x86"],
+        "x86" => &["i686", "i386", "x86", "386"],
         "arm" => &["armv7l", "armv7", "armhf", "armv6l", "arm"],
         _ => &[],
     }
 }
 
 const ALL_ARCH_TOKENS: &[&str] = &[
-    "x86_64", "amd64", "x64", "aarch64", "arm64", "i686", "i386", "x86", "armv7l", "armv7",
-    "armhf", "armv6l", "ppc64le", "riscv64", "s390x",
+    "x86_64",
+    "amd64",
+    "x64",
+    "aarch64",
+    "arm64",
+    "arm",
+    "i686",
+    "i386",
+    "x86",
+    "386",
+    "armv7l",
+    "armv7",
+    "armhf",
+    "armv6l",
+    "ppc64le",
+    "ppc64",
+    "riscv64",
+    "s390x",
+    "loong64",
+    "loongarch64",
+    "mips",
+    "mips64",
+    "mips64le",
+    "mipsle",
 ];
 
 // substring match where the token is bounded by non-alphanumeric characters (or
@@ -1094,6 +1487,44 @@ mod tests {
                     "checksums.txt",
                 ],
                 "tool_1.0.0_linux_amd64.tar.gz",
+            ),
+            // web release page with parent-prefixed platform dirs (antigravity style).
+            (
+                &[
+                    "darwin-arm/Antigravity.dmg",
+                    "darwin-x64/Antigravity.dmg",
+                    "windows-x64/Antigravity-x64.exe",
+                    "windows-arm/Antigravity-arm64.exe",
+                    "linux-x64/Antigravity.tar.gz",
+                    "linux-arm/Antigravity.tar.gz",
+                ],
+                "linux-x64/Antigravity.tar.gz",
+            ),
+            // go.dev/dl style with src tarball and 386/armv6l/ppc64le/freebsd builds.
+            (
+                &[
+                    "go1.27.4.src.tar.gz",
+                    "go1.27.4.darwin-arm64.tar.gz",
+                    "go1.27.4.windows-amd64.msi",
+                    "go1.27.4.freebsd-amd64.tar.gz",
+                    "go1.27.4.linux-386.tar.gz",
+                    "go1.27.4.linux-arm64.tar.gz",
+                    "go1.27.4.linux-armv6l.tar.gz",
+                    "go1.27.4.linux-amd64.tar.gz",
+                ],
+                "go1.27.4.linux-amd64.tar.gz",
+            ),
+            // ziglang.org/download style with source, bootstrap, and freebsd builds.
+            (
+                &[
+                    "zig-0.17.1.tar.xz",
+                    "zig-bootstrap-0.17.1.tar.xz",
+                    "zig-x86_64-freebsd-0.17.1.tar.xz",
+                    "zig-aarch64-linux-0.17.1.tar.xz",
+                    "zig-arm-linux-0.17.1.tar.xz",
+                    "zig-x86_64-linux-0.17.1.tar.xz",
+                ],
+                "zig-x86_64-linux-0.17.1.tar.xz",
             ),
         ];
         for (names, expected) in cases {

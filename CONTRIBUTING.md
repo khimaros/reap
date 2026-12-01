@@ -33,6 +33,13 @@ needs `python3` and no network access.
 this runs `cargo fmt`, `cargo clippy -D warnings`, `cargo check`, and the e2e
 tests.
 
+## clean
+
+    make clean-build    # cargo output
+    make clean-intermediates  # cargo output but the release binaries
+    make clean-deps     # nothing yet: crates live in ~/.cargo
+    make clean          # both
+
 ## style
 
 comments and command-line output are lowercase, except acronyms or emphasis. no

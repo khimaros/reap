@@ -10,11 +10,14 @@ forge release pages.
   reintegrate, uninstall) plus the confirmation/dry-run gate, asset selection,
   and package naming.
 - `forge` -- url normalization/parsing, forge detection, the release api clients
-  (latest, by-tag, list), asset and direct downloads (with a tty progress
-  indicator).
-- `archive` -- extracting `.tar.*`/`.zip` assets and locating the single binary.
+  (latest, by-tag, list), url probing (web page vs direct file), asset and
+  direct downloads (with a tty progress indicator).
+- `web` -- scraping downloadable release links from arbitrary html pages, with
+  a headless chromium fallback for js-rendered pages.
+- `archive` -- extracting `.tar.*`/`.zip` assets into either a single binary or
+  a full bundle directory symlinked from `dest`.
 - `state` -- the on-disk record of installed packages and their parameters.
-- `desktop` -- appimage launcher extraction and installation/removal.
+- `desktop` -- appimage and bundle launcher extraction and installation/removal.
 - `config` -- resolution of xdg paths.
 - `util` -- small pure helpers (timestamps, sizes, tilde expansion, chmod).
 
@@ -88,6 +91,51 @@ appimages delivered inside an archive (`foo.AppImage.tar.gz`).
 `update` reconstructs each repo from the stored url and forge, refetches the
 latest release, and re-runs the same install path with the stored match,
 destination, and desktop choice. only packages whose tag changed are touched.
+each package is planned and applied independently: a failure is reported as
+`error: <name>: ...` and skipped, and the command exits nonzero after the rest
+have been processed. the exception is a forge api refusing the client (401, 403,
+429: a bad token or an exhausted rate limit), surfaced by `get_json` as a typed
+`forge::Refused` error; it would fail every package alike, so it aborts.
+
+## web release pages
+
+when a non-forge url responds with `text/html` (or `--forge web` is passed),
+reap treats it as a web release listing rather than a direct file download.
+`web` parses `<a href>` links from the static html first, resolving relative
+urls against the page url; if static html contains no downloadable artifact
+links (a js-rendered page such as `antigravity.google/releases`), it shells out
+to an installed chromium-family browser (`--headless=new --dump-dom`, override
+with `REAP_BROWSER` or disable with `REAP_BROWSER=none`) and parses the
+rendered dom.
+
+discovered links are grouped by dotted version parsed from the url path and
+sorted descending so the newest version is selected. when multiple links share
+a filename or the filename omits platform tokens while its parent path segment
+carries them (e.g. `linux-x64/Antigravity.tar.gz`), the parent segment is
+prefixed so host selection and `-a` globs can distinguish builds. the package
+name defaults to the selected asset's stripped stem (e.g. `antigravity`, `go`,
+`zig`). web packages are recorded with `forge: "web"`, so `reap update`
+re-scrapes the page and updates whenever a newer version appears.
+
+## bundle archives
+
+archives containing runtime resources (shared libraries, data packs, or resource
+subdirectories) alongside runnable binaries are auto-detected as bundles (or
+forced with `--bundle`), while single-binary archives and appimage-in-archive
+assets keep extracting a single file. archives are staged under
+`$XDG_DATA_HOME/reap/bundles` (keeping large downloads off `/tmp` ramfs), any
+lone top-level directory is unwrapped, the tree is swapped atomically into
+`$XDG_DATA_HOME/reap/bundles/<name>`, and `dest` is symlinked to the chosen
+entrypoint binary (preferring `bin/<name>` wrappers over root binaries, then
+matching the package or fallback name, or `--bin`). bundles with an embedded
+`.desktop` file or gui app runtime markers (electron `resources/app.asar`,
+`chrome-sandbox`, gecko, qt/gtk) auto-integrate unless `--no-desktop` is given,
+reading metadata and icons from the bundle (including electron `app.asar` or a
+web page's `<link rel="icon">` fallback); `--desktop` synthesizes a launcher
+for any other bundle. `uninstall` removes both the symlink and the bundle
+directory. when a release listing omits asset sizes (e.g. web or gitlab),
+`install` probes `Content-Length` for the selected asset before printing the
+plan, and `query` omits unknown sizes instead of printing `0 B`.
 
 ## direct downloads
 
@@ -140,8 +188,9 @@ icon may need a shell reload to show.)
 ## paths
 
 xdg defaults, each overridable: binaries in `~/.local/bin` (or `REAP_BIN_DIR`),
-launchers in `$XDG_DATA_HOME/applications`, icons in
-`$XDG_DATA_HOME/icons/reap`, state in `$XDG_STATE_HOME/reap`.
+bundles in `$XDG_DATA_HOME/reap/bundles`, launchers in
+`$XDG_DATA_HOME/applications`, icons in `$XDG_DATA_HOME/icons/reap`, state in
+`$XDG_STATE_HOME/reap`.
 
 ## releases
 
@@ -170,6 +219,7 @@ so the e2e suite exercises the whole flow offline.
 
 clap (cli), serde/serde_json (state + api json), ureq (http), glob and regex
 (asset/tag matching), anyhow (errors). url encoding and date formatting are implemented
-locally to avoid extra dependencies. archive extraction and desktop integration
-shell out to system tools already expected on a linux desktop (`tar`, `unzip`,
-the appimage runtime, `update-desktop-database`) rather than adding crates.
+locally to avoid extra dependencies. archive extraction, desktop integration, and js-rendered web pages shell out to
+system tools already expected on a linux desktop (`tar`, `unzip`, the appimage
+runtime, `update-desktop-database`, and optionally chromium/chrome) rather than
+adding crates.

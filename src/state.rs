@@ -29,6 +29,12 @@ pub struct Package {
     pub asset: String,
     #[serde(default)]
     pub binary: Option<String>,
+    // keep the full extracted archive tree as a bundle (forced by --bundle or
+    // auto-detected for multi-resource archives).
+    #[serde(default)]
+    pub bundle: bool,
+    #[serde(default)]
+    pub bundle_dir: Option<String>,
     // installed straight from a download url rather than a forge release.
     #[serde(default)]
     pub direct: bool,

@@ -30,6 +30,7 @@ unset REAP_BIN_DIR
 BIN_DIR="$HOME/.local/bin"
 APPS_DIR="$XDG_DATA_HOME/applications"
 ICONS_DIR="$XDG_DATA_HOME/icons/reap"
+BUNDLES_DIR="$XDG_DATA_HOME/reap/bundles"
 STATE_FILE="$XDG_STATE_HOME/reap/state.json"
 
 REPO_URL="https://github.com/refactoringhq/tolaria"
@@ -38,6 +39,7 @@ TOOL_URL="https://github.com/acme/tool"
 ZIP_URL="https://github.com/acme/ztool"
 WRAP_URL="https://github.com/acme/wrapped"
 QUIET_URL="https://github.com/acme/quiet"
+RENAMED_URL="https://github.com/acme/renamed"
 
 PASS=0
 FAIL=0
@@ -155,6 +157,19 @@ write_archive_release() {
     {"name": "sha256sums.txt", "browser_download_url": "http://127.0.0.1:${PORT}/assets/sha256sums.txt", "size": 1}
   ]
 }
+JSON
+}
+
+write_renamed_release() {
+    # $1 = asset name, $2 = version. lets a test rename the asset between
+    # releases (as kelivo did) so the stored -a glob stops matching.
+    local release="$SERVE_ROOT/repos/acme/renamed/releases/latest"
+    mkdir -p "$(dirname "$release")" "$SERVE_ROOT/assets"
+    make_appimage "$SERVE_ROOT/assets/$1"
+    cat > "$release" <<JSON
+{ "tag_name": "v$2", "assets": [
+  {"name": "$1", "browser_download_url": "http://127.0.0.1:${PORT}/assets/$1", "size": 8}
+]}
 JSON
 }
 
@@ -388,6 +403,35 @@ main() {
     check "archive package updated" '[ "$("$BIN_DIR/tool")" = "tool 2.1.0" ]'
     check "archive state tag updated" 'grep -q "v2.1.0" "$STATE_FILE"'
 
+    log "update continues past a package whose asset was renamed upstream"
+    write_renamed_release "Renamed_linux_1.0.0.AppImage" "1.0.0"
+    "$REAP" install -y -a 'Renamed_linux_*.AppImage' "$RENAMED_URL" >/dev/null
+    write_renamed_release "Renamed-1.1.0-x86_64.AppImage" "1.1.0"
+    write_archive_release "2.2.0"
+    if "$REAP" update -y >"$TEST_DIR/update.out" 2>"$TEST_DIR/update.err"; then
+        fail "update with a failed package should exit nonzero"
+    else
+        pass "update with a failed package exits nonzero"
+    fi
+    check "failure names the package" 'grep -q "renamed: no assets matched" "$TEST_DIR/update.err"'
+    check "other packages still updated" '[ "$("$BIN_DIR/tool")" = "tool 2.2.0" ]'
+    check "failed package keeps its old tag" 'grep -q "Renamed_linux_1.0.0.AppImage" "$STATE_FILE"'
+
+    log "update aborts when the forge refuses requests (rate limit)"
+    refused="$SERVE_ROOT/repos/acme/renamed/releases/latest.status"
+    echo 403 > "$refused"
+    write_archive_release "2.3.0"
+    if "$REAP" update -y >"$TEST_DIR/update.out" 2>"$TEST_DIR/update.err"; then
+        fail "update refused by the forge should exit nonzero"
+    else
+        pass "update refused by the forge exits nonzero"
+    fi
+    check "refusal suggests a token" 'grep -q "token" "$TEST_DIR/update.err"'
+    check "refusal is reported once" '[ "$(grep -c "error" "$TEST_DIR/update.err")" -eq 1 ]'
+    check "refusal aborts before later packages update" '[ "$("$BIN_DIR/tool")" = "tool 2.2.0" ]'
+    rm -f "$refused"
+    "$REAP" uninstall -y renamed >/dev/null
+
     log "install an appimage shipped inside a tarball, ignoring decoy assets"
     write_wrapped_release
     "$REAP" install -y "$WRAP_URL" >/dev/null
@@ -493,6 +537,178 @@ main() {
     check "state records the install dest" 'grep -q "installsh/reap" "$STATE_FILE"'
     out="$("$ish_bin/reap" update -y reap)"
     check "reap update keeps reap up to date" '[[ "$out" == *"up to date"* ]]'
+
+    log "static html web listing discovers versions and installs a multi-resource bundle"
+    host_arch="$(uname -m)"
+    case "$host_arch" in
+        x86_64|amd64) web_arch=x64; other_arch=arm ;;
+        aarch64|arm64) web_arch=arm64; other_arch=x64 ;;
+        *) web_arch="$host_arch"; other_arch=arm64 ;;
+    esac
+    make_web_bundle() {
+        local ver="$1" out_tar="$2"
+        local stage="$TEST_DIR/web-bundle-stage"
+        rm -rf "$stage"; mkdir -p "$stage/webapp-${ver}/resources"
+        cat > "$stage/webapp-${ver}/webapp" <<'SH'
+#!/usr/bin/env bash
+dir="$(dirname "$(readlink -f "$0")")"
+cat "$dir/resources/version.dat"
+SH
+        chmod +x "$stage/webapp-${ver}/webapp"
+        printf 'lib-bytes' > "$stage/webapp-${ver}/libcore.so"
+        chmod +x "$stage/webapp-${ver}/libcore.so"
+        printf 'webapp %s\n' "$ver" > "$stage/webapp-${ver}/resources/version.dat"
+        mkdir -p "$(dirname "$out_tar")"
+        tar -C "$stage" -czf "$out_tar" "webapp-${ver}"
+    }
+    make_web_bundle "1.9.0" "$SERVE_ROOT/web/dl/webapp-1.9.0-linux-${web_arch}.tar.gz"
+    make_web_bundle "1.10.0" "$SERVE_ROOT/web/dl/webapp-1.10.0-linux-${web_arch}.tar.gz"
+    cp "$SERVE_ROOT/web/dl/webapp-1.10.0-linux-${web_arch}.tar.gz" \
+       "$SERVE_ROOT/web/dl/webapp-1.10.0-linux-${other_arch}.tar.gz"
+    printf 'dmg' > "$SERVE_ROOT/web/dl/webapp-1.10.0-darwin-arm64.dmg"
+    cat > "$SERVE_ROOT/web/releases.html" <<HTML
+<!doctype html><html><body>
+<a href="/web/dl/webapp-1.9.0-linux-${web_arch}.tar.gz">1.9.0</a>
+<a href="/web/dl/webapp-1.10.0-linux-${web_arch}.tar.gz">1.10.0 linux</a>
+<a href="/web/dl/webapp-1.10.0-linux-${other_arch}.tar.gz">1.10.0 other</a>
+<a href="/web/dl/webapp-1.10.0-darwin-arm64.dmg">1.10.0 mac</a>
+</body></html>
+HTML
+    WEB_URL="http://127.0.0.1:${PORT}/web/releases.html"
+    out="$("$REAP" query "$WEB_URL")"
+    check "web query lists versions" '[[ "$out" == *"1.9.0"* && "$out" == *"1.10.0"* ]]'
+    check "web query marks highest numeric version latest" '[[ "$out" == *"* 1.10.0"* ]]'
+    "$REAP" install -y "$WEB_URL" >/dev/null
+    check "web bundle symlink created" '[ -L "$BIN_DIR/webapp" ]'
+    check "web bundle directory installed" '[ -d "$BUNDLES_DIR/webapp" ]'
+    check "web bundle binary reads sibling resource" '[ "$("$BIN_DIR/webapp")" = "webapp 1.10.0" ]'
+    out="$("$REAP" info webapp)"
+    check "web info shows Web forge" '[[ "$out" == *"Web"* ]]'
+    check "web info shows bundle path" '[[ "$out" == *"$BUNDLES_DIR/webapp"* ]]'
+    out="$("$REAP" update -y webapp)"
+    check "web update is a no-op when up to date" '[[ "$out" == *"up to date"* ]]'
+    make_web_bundle "1.11.0" "$SERVE_ROOT/web/dl/webapp-1.11.0-linux-${web_arch}.tar.gz"
+    cat >> "$SERVE_ROOT/web/releases.html" <<HTML
+<a href="/web/dl/webapp-1.11.0-linux-${web_arch}.tar.gz">1.11.0 linux</a>
+HTML
+    "$REAP" update -y webapp >/dev/null
+    check "web update installs newer bundle" '[ "$("$BIN_DIR/webapp")" = "webapp 1.11.0" ]'
+    "$REAP" uninstall -y webapp >/dev/null
+    check_not "web uninstall removes symlink" '[ -L "$BIN_DIR/webapp" ]'
+    check_not "web uninstall removes bundle dir" '[ -d "$BUNDLES_DIR/webapp" ]'
+
+    log "js-rendered web release page (antigravity-style) via headless browser fallback"
+    mkdir -p "$SERVE_ROOT/spa" "$SERVE_ROOT/cdn/2.37.0-6712985268387840/linux-${web_arch}"
+    printf '<svg>agy-icon</svg>' > "$SERVE_ROOT/spa/favicon.svg"
+    cat > "$SERVE_ROOT/spa/releases.html" <<'HTML'
+<!doctype html><html><head>
+<link rel="icon" type="image/svg+xml" href="/spa/favicon.svg" sizes="any">
+</head><body><div id="versions-target"></div></body></html>
+HTML
+    stage="$TEST_DIR/agy-stage"; rm -rf "$stage"
+    mkdir -p "$stage/Antigravity-${web_arch}/resources/bin"
+    cat > "$stage/Antigravity-${web_arch}/antigravity" <<'SH'
+#!/usr/bin/env bash
+dir="$(dirname "$(readlink -f "$0")")"
+cat "$dir/resources/app.asar"
+SH
+    printf '#!/bin/sh\necho sandbox\n' > "$stage/Antigravity-${web_arch}/chrome-sandbox"
+    printf '#!/bin/sh\necho ls\n' > "$stage/Antigravity-${web_arch}/resources/bin/language_server"
+    chmod +x "$stage/Antigravity-${web_arch}/antigravity" \
+             "$stage/Antigravity-${web_arch}/chrome-sandbox" \
+             "$stage/Antigravity-${web_arch}/resources/bin/language_server"
+    printf 'ffmpeg-so' > "$stage/Antigravity-${web_arch}/libffmpeg.so"
+    chmod +x "$stage/Antigravity-${web_arch}/libffmpeg.so"
+    printf 'antigravity 2.37.0\n' > "$stage/Antigravity-${web_arch}/resources/app.asar"
+    tar -C "$stage" -czf \
+        "$SERVE_ROOT/cdn/2.37.0-6712985268387840/linux-${web_arch}/Antigravity.tar.gz" \
+        "Antigravity-${web_arch}"
+    FAKE_BROWSER="$TEST_DIR/fake-browser.sh"
+    cat > "$FAKE_BROWSER" <<SH
+#!/usr/bin/env bash
+cat <<HTML
+<!doctype html><html><head>
+<link rel="icon" type="image/svg+xml" href="/spa/favicon.svg" sizes="any">
+</head><body>
+<a href="http://127.0.0.1:${PORT}/cdn/2.37.0-6712985268387840/darwin-arm/Antigravity.dmg">macOS</a>
+<a href="http://127.0.0.1:${PORT}/cdn/2.37.0-6712985268387840/windows-x64/Antigravity-x64.exe">Win</a>
+<a href="http://127.0.0.1:${PORT}/cdn/2.37.0-6712985268387840/linux-${web_arch}/Antigravity.tar.gz">Linux</a>
+<a href="http://127.0.0.1:${PORT}/cdn/2.37.0-6712985268387840/linux-${other_arch}/Antigravity.tar.gz">Linux other</a>
+</body></html>
+HTML
+SH
+    chmod +x "$FAKE_BROWSER"
+    SPA_URL="http://127.0.0.1:${PORT}/spa/releases.html"
+    out="$(REAP_BROWSER="$FAKE_BROWSER" "$REAP" query "$SPA_URL")"
+    check "spa query shows single release assets" '[[ "$out" == *"2.37.0"* ]]'
+    check "spa query auto-selects host platform asset" \
+        '[[ "$out" == *"* linux-${web_arch}/Antigravity.tar.gz"* ]]'
+    check_not "spa query omits unknown 0 B size" '[[ "$out" == *"0 B"* ]]'
+    plan="$(REAP_BROWSER="$FAKE_BROWSER" "$REAP" -n install "$SPA_URL")"
+    check_not "spa dry-run plan does not show 0 B" '[[ "$plan" == *"(0 B)"* ]]'
+    check "spa dry-run plan probes real asset size" '[[ "$plan" == *" B)"* || "$plan" == *" KiB)"* ]]'
+    REAP_BROWSER="$FAKE_BROWSER" "$REAP" install -y "$SPA_URL" >/dev/null
+    check "spa bundle symlink installed" '[ -L "$BIN_DIR/antigravity" ]'
+    check "spa bundle runs with resources" '[ "$("$BIN_DIR/antigravity")" = "antigravity 2.37.0" ]'
+    check "spa version recorded in state" 'grep -q "\"tag\": \"2.37.0\"" "$STATE_FILE"'
+    check "gui bundle auto-creates desktop launcher" '[ -e "$APPS_DIR/reap-antigravity.desktop" ]'
+    check "gui bundle fetches web page svg icon" '[ -e "$ICONS_DIR/antigravity.svg" ]'
+    check "gui bundle launcher references icon" 'grep -q "^Icon=$ICONS_DIR/antigravity.svg$" "$APPS_DIR/reap-antigravity.desktop"'
+    check "gui bundle launcher Exec points at dest" 'grep -q "Exec=$BIN_DIR/antigravity" "$APPS_DIR/reap-antigravity.desktop"'
+    REAP_BROWSER="$FAKE_BROWSER" "$REAP" install -y --no-desktop --name agy -d "$BIN_DIR/agy" "$SPA_URL" >/dev/null
+    check "renamed spa bundle finds binary via fallback name" '[ "$("$BIN_DIR/agy")" = "antigravity 2.37.0" ]'
+    check_not "--no-desktop suppresses gui bundle launcher" '[ -e "$APPS_DIR/reap-agy.desktop" ]'
+    "$REAP" uninstall -y antigravity agy >/dev/null
+    check_not "spa bundle dir removed on uninstall" '[ -d "$BUNDLES_DIR/antigravity" ]'
+    check_not "gui bundle launcher removed on uninstall" '[ -e "$APPS_DIR/reap-antigravity.desktop" ]'
+    check_not "gui bundle icon removed on uninstall" '[ -e "$ICONS_DIR/antigravity.svg" ]'
+
+    log "bundle prefers bin/<name> wrapper and integrates desktop launchers"
+    stage="$TEST_DIR/ide-stage"; rm -rf "$stage"
+    mkdir -p "$stage/MyIDE/bin" "$stage/MyIDE/resources"
+    printf '#!/bin/sh\necho raw-binary\n' > "$stage/MyIDE/myide"
+    printf '#!/bin/sh\necho bin-wrapper\n' > "$stage/MyIDE/bin/myide"
+    chmod +x "$stage/MyIDE/myide" "$stage/MyIDE/bin/myide"
+    printf 'so' > "$stage/MyIDE/libEGL.so"
+    printf 'pak' > "$stage/MyIDE/resources/data.pak"
+    tar -C "$stage" -czf "$SERVE_ROOT/assets/myide-1.0.0.tar.gz" MyIDE
+    "$REAP" install -y --name myide --desktop \
+        "http://127.0.0.1:${PORT}/assets/myide-1.0.0.tar.gz" >/dev/null
+    check "ide bundle prefers bin/ wrapper" '[ "$("$BIN_DIR/myide")" = "bin-wrapper" ]'
+    check "ide bundle --desktop creates launcher" '[ -e "$APPS_DIR/reap-myide.desktop" ]'
+    check "ide launcher Exec points at dest" 'grep -q "Exec=$BIN_DIR/myide" "$APPS_DIR/reap-myide.desktop"'
+    rm -f "$APPS_DIR/reap-myide.desktop"
+    "$REAP" reintegrate -y myide >/dev/null
+    check "reintegrate rebuilds bundle launcher" '[ -e "$APPS_DIR/reap-myide.desktop" ]'
+    "$REAP" uninstall -y myide >/dev/null
+    check_not "ide bundle removed on uninstall" '[ -d "$BUNDLES_DIR/myide" ]'
+    check_not "ide launcher removed on uninstall" '[ -e "$APPS_DIR/reap-myide.desktop" ]'
+
+    log "bundle with embedded .desktop and icon auto-integrates"
+    stage="$TEST_DIR/desk-stage"; rm -rf "$stage"
+    mkdir -p "$stage/deskapp"
+    printf '#!/bin/sh\necho deskapp-ok\n' > "$stage/deskapp/deskapp"
+    chmod +x "$stage/deskapp/deskapp"
+    printf 'so' > "$stage/deskapp/libapp.so"
+    cat > "$stage/deskapp/deskapp.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=DeskApp
+Exec=deskapp %U
+Icon=deskapp
+DESKTOP
+    printf '<svg>desk</svg>' > "$stage/deskapp/deskapp.svg"
+    tar -C "$stage" -czf "$SERVE_ROOT/assets/deskapp-1.0.0.tar.gz" deskapp
+    "$REAP" install -y --name deskapp \
+        "http://127.0.0.1:${PORT}/assets/deskapp-1.0.0.tar.gz" >/dev/null
+    check "embedded desktop launcher auto-installed" '[ -e "$APPS_DIR/reap-deskapp.desktop" ]'
+    check "embedded icon auto-installed" '[ -e "$ICONS_DIR/deskapp.svg" ]'
+    check "embedded launcher Exec rewritten" 'grep -q "Exec=$BIN_DIR/deskapp %U" "$APPS_DIR/reap-deskapp.desktop"'
+    check "embedded launcher Icon rewritten" 'grep -q "^Icon=$ICONS_DIR/deskapp.svg$" "$APPS_DIR/reap-deskapp.desktop"'
+    "$REAP" uninstall -y deskapp >/dev/null
+    check_not "embedded bundle removed" '[ -d "$BUNDLES_DIR/deskapp" ]'
+    check_not "embedded launcher removed" '[ -e "$APPS_DIR/reap-deskapp.desktop" ]'
+    check_not "embedded icon removed" '[ -e "$ICONS_DIR/deskapp.svg" ]'
 
     echo
     log "results: $PASS passed, $FAIL failed"

@@ -6,6 +6,7 @@ mod desktop;
 mod forge;
 mod state;
 mod util;
+mod web;
 
 use clap::Parser;
 
