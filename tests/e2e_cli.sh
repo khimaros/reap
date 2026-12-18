@@ -658,6 +658,46 @@ SH
     REAP_BROWSER="$FAKE_BROWSER" "$REAP" install -y --no-desktop --name agy -d "$BIN_DIR/agy" "$SPA_URL" >/dev/null
     check "renamed spa bundle finds binary via fallback name" '[ "$("$BIN_DIR/agy")" = "antigravity 2.37.0" ]'
     check_not "--no-desktop suppresses gui bundle launcher" '[ -e "$APPS_DIR/reap-agy.desktop" ]'
+
+    log "electron bundle update ignores chrome-sandbox and crashpad helpers when main binary is renamed"
+    mkdir -p "$SERVE_ROOT/cdn/2.42.0-7000000000000000/linux-${web_arch}"
+    stage="$TEST_DIR/agy-stage-242"; rm -rf "$stage"
+    mkdir -p "$stage/Antigravity-${web_arch}/resources/bin"
+    cat > "$stage/Antigravity-${web_arch}/antigravity-app" <<'SH'
+#!/usr/bin/env bash
+dir="$(dirname "$(readlink -f "$0")")"
+cat "$dir/resources/app.asar"
+SH
+    printf '#!/bin/sh\necho sandbox\n' > "$stage/Antigravity-${web_arch}/chrome-sandbox"
+    printf '#!/bin/sh\necho crashpad\n' > "$stage/Antigravity-${web_arch}/chrome_crashpad_handler"
+    printf '#!/bin/sh\necho ls\n' > "$stage/Antigravity-${web_arch}/resources/bin/language_server"
+    chmod +x "$stage/Antigravity-${web_arch}/antigravity-app" \
+             "$stage/Antigravity-${web_arch}/chrome-sandbox" \
+             "$stage/Antigravity-${web_arch}/chrome_crashpad_handler" \
+             "$stage/Antigravity-${web_arch}/resources/bin/language_server"
+    printf 'ffmpeg-so' > "$stage/Antigravity-${web_arch}/libffmpeg.so"
+    chmod +x "$stage/Antigravity-${web_arch}/libffmpeg.so"
+    printf 'antigravity 2.42.0\n' > "$stage/Antigravity-${web_arch}/resources/app.asar"
+    tar -C "$stage" -czf \
+        "$SERVE_ROOT/cdn/2.42.0-7000000000000000/linux-${web_arch}/Antigravity.tar.gz" \
+        "Antigravity-${web_arch}"
+    cat > "$FAKE_BROWSER" <<SH
+#!/usr/bin/env bash
+cat <<HTML
+<!doctype html><html><head>
+<link rel="icon" type="image/svg+xml" href="/spa/favicon.svg" sizes="any">
+</head><body>
+<a href="http://127.0.0.1:${PORT}/cdn/2.42.0-7000000000000000/linux-${web_arch}/Antigravity.tar.gz">Linux</a>
+<a href="http://127.0.0.1:${PORT}/cdn/2.42.0-7000000000000000/linux-${other_arch}/Antigravity.tar.gz">Linux other</a>
+</body></html>
+HTML
+SH
+    chmod +x "$FAKE_BROWSER"
+    check "electron bundle updates when main binary is renamed" \
+        'REAP_BROWSER="$FAKE_BROWSER" "$REAP" update -y antigravity >/dev/null 2>&1'
+    check "renamed electron binary runs new version" \
+        '[ "$("$BIN_DIR/antigravity")" = "antigravity 2.42.0" ]'
+
     "$REAP" uninstall -y antigravity agy >/dev/null
     check_not "spa bundle dir removed on uninstall" '[ -d "$BUNDLES_DIR/antigravity" ]'
     check_not "gui bundle launcher removed on uninstall" '[ -e "$APPS_DIR/reap-antigravity.desktop" ]'
@@ -709,6 +749,48 @@ DESKTOP
     check_not "embedded bundle removed" '[ -d "$BUNDLES_DIR/deskapp" ]'
     check_not "embedded launcher removed" '[ -e "$APPS_DIR/reap-deskapp.desktop" ]'
     check_not "embedded icon removed" '[ -e "$ICONS_DIR/deskapp.svg" ]'
+
+    log "updating currently-executing elf binaries avoids ETXTBSY"
+    sleep_bin="$(command -v sleep)"
+    write_busy_releases() {
+        local ver="$1"
+        local b_rel="$SERVE_ROOT/repos/acme/busybin/releases/latest"
+        local a_rel="$SERVE_ROOT/repos/acme/busyarc/releases/latest"
+        mkdir -p "$(dirname "$b_rel")" "$(dirname "$a_rel")" "$SERVE_ROOT/assets"
+        cp "$sleep_bin" "$SERVE_ROOT/assets/busybin-${ver}"
+        local bstage="$TEST_DIR/busyarc-stage"
+        rm -rf "$bstage"; mkdir -p "$bstage"
+        cp "$sleep_bin" "$bstage/busyarc"
+        tar -C "$bstage" -czf "$SERVE_ROOT/assets/busyarc-${ver}.tar.gz" busyarc
+        cat > "$b_rel" <<JSON
+{ "tag_name": "v${ver}", "assets": [
+  {"name": "busybin-${ver}", "browser_download_url": "http://127.0.0.1:${PORT}/assets/busybin-${ver}", "size": 1}
+]}
+JSON
+        cat > "$a_rel" <<JSON
+{ "tag_name": "v${ver}", "assets": [
+  {"name": "busyarc-${ver}.tar.gz", "browser_download_url": "http://127.0.0.1:${PORT}/assets/busyarc-${ver}.tar.gz", "size": 1}
+]}
+JSON
+    }
+    write_busy_releases "1.0.0"
+    "$REAP" install -y "https://github.com/acme/busybin" >/dev/null
+    "$REAP" install -y "https://github.com/acme/busyarc" >/dev/null
+    "$BIN_DIR/busybin" 30 &
+    busy_pid1=$!
+    "$BIN_DIR/busyarc" 30 &
+    busy_pid2=$!
+    sleep 0.1
+    write_busy_releases "2.0.0"
+    check "update bare elf binary while executing succeeds" \
+        '"$REAP" update -y busybin >/dev/null 2>&1'
+    check "update archive elf binary while executing succeeds" \
+        '"$REAP" update -y busyarc >/dev/null 2>&1'
+    kill "$busy_pid1" "$busy_pid2" 2>/dev/null || true
+    wait "$busy_pid1" "$busy_pid2" 2>/dev/null || true
+    check "busybin updated to v2.0.0" 'grep -q "busybin-2.0.0" "$STATE_FILE"'
+    check "busyarc updated to v2.0.0" 'grep -q "busyarc-2.0.0.tar.gz" "$STATE_FILE"'
+    "$REAP" uninstall -y busybin busyarc >/dev/null
 
     echo
     log "results: $PASS passed, $FAIL failed"

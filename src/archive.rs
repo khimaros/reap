@@ -21,6 +21,19 @@ const TARBALL_SUFFIXES: [&str; 9] = [
 
 const SHARED_LIB_EXTS: [&str; 3] = [".so", ".dylib", ".dll"];
 
+// runtime helper executables shipped alongside electron/chromium/gecko apps
+// that are never the user-facing entrypoint binary.
+const HELPER_BINS: [&str; 8] = [
+    "chrome-sandbox",
+    "chrome_crashpad_handler",
+    "crashreporter",
+    "minidump-analyzer",
+    "pingsender",
+    "updater",
+    "glxtest",
+    "vaapitest",
+];
+
 // packaging and documentation files that frequently sit next to a single cli
 // binary in a tarball and should not trigger bundle mode.
 const AUX_DIRS: [&str; 8] = [
@@ -163,18 +176,12 @@ fn extract_and_install(
 }
 
 fn install_single(binary: &Path, dest: &Path) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    // remove an existing symlink so copying does not overwrite a stale bundle target.
-    if fs::symlink_metadata(dest)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        let _ = fs::remove_file(dest);
-    }
-    fs::copy(binary, dest).with_context(|| format!("installing to {}", dest.display()))?;
-    Ok(())
+    crate::util::atomic_replace(dest, |tmp| {
+        fs::copy(binary, tmp).with_context(|| format!("installing to {}", dest.display()))?;
+        crate::util::make_executable(tmp)
+            .with_context(|| format!("chmod +x {}", dest.display()))?;
+        Ok(())
+    })
 }
 
 // move the extracted bundle tree into bundles_dir/<pkg> and symlink dest ->
@@ -203,15 +210,8 @@ fn install_bundle(content: &Path, binary: &Path, dest: &Path, pkg: &str) -> Resu
     if had_old {
         let _ = fs::remove_dir_all(&backup);
     }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if fs::symlink_metadata(dest).is_ok() {
-        let _ = fs::remove_file(dest);
-    }
     let bin_path = target.join(&rel_bin);
-    std::os::unix::fs::symlink(&bin_path, dest)
-        .with_context(|| format!("symlinking {} -> {}", dest.display(), bin_path.display()))?;
+    crate::util::atomic_symlink(&bin_path, dest)?;
     Ok(target)
 }
 
@@ -262,6 +262,13 @@ fn is_shared_lib(p: &Path) -> bool {
     };
     let lower = name.to_ascii_lowercase();
     SHARED_LIB_EXTS.iter().any(|e| lower.ends_with(e)) || lower.contains(".so.")
+}
+
+fn is_helper_bin(p: &Path) -> bool {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| HELPER_BINS.iter().any(|h| n.eq_ignore_ascii_case(h)))
+        .unwrap_or(false)
 }
 
 // docs, licenses, manpages, and shell completions are not runtime resources.
@@ -353,7 +360,18 @@ fn find_binary(root: &Path, hint: Option<&str>, names: &[&str]) -> Result<PathBu
                 .filter(|f| is_executable(f) && !is_shared_lib(f))
                 .cloned()
                 .collect();
-            if execs.is_empty() { files } else { execs }
+            let non_helpers: Vec<PathBuf> = execs
+                .iter()
+                .filter(|f| !is_helper_bin(f))
+                .cloned()
+                .collect();
+            if !non_helpers.is_empty() {
+                non_helpers
+            } else if !execs.is_empty() {
+                execs
+            } else {
+                files
+            }
         }
     };
     if pool.len() == 1 {
@@ -539,6 +557,19 @@ mod tests {
         let bin = find_binary(&ide, None, &["antigravity-ide"]).unwrap();
         assert_eq!(bin, ide.join("bin/antigravity-ide"));
         let _ = fs::remove_dir_all(&ide);
+
+        // electron bundle with renamed main binary ignores chromium helper binaries.
+        let renamed = temp_tree("electron-renamed");
+        touch(&renamed, "antigravity-app", true);
+        touch(&renamed, "chrome-sandbox", true);
+        touch(&renamed, "chrome_crashpad_handler", true);
+        touch(&renamed, "libffmpeg.so", true);
+        touch(&renamed, "resources/app.asar", false);
+        touch(&renamed, "resources/bin/language_server", true);
+        assert!(is_bundle(&renamed).unwrap());
+        let bin = find_binary(&renamed, None, &["antigravity"]).unwrap();
+        assert_eq!(bin, renamed.join("antigravity-app"));
+        let _ = fs::remove_dir_all(&renamed);
     }
 
     #[test]

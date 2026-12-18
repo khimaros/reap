@@ -345,7 +345,6 @@ fn perform_install(p: Plan) -> Result<String> {
         }
         installed.bundle_dir
     } else {
-        remove_if_symlink(p.dest);
         forge::download(&p.asset.url, p.dest, &p.asset.name)?;
         None
     };
@@ -382,15 +381,6 @@ fn perform_install(p: Plan) -> Result<String> {
         },
     )?;
     Ok(tag)
-}
-
-fn remove_if_symlink(p: &Path) {
-    if fs::symlink_metadata(p)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        let _ = fs::remove_file(p);
-    }
 }
 
 fn cleanup_stale_bundle(prev: Option<&str>, current: Option<&Path>) {
@@ -600,8 +590,12 @@ fn place_direct(
         }
         installed.bundle_dir
     } else {
-        remove_if_symlink(dest);
-        fs::copy(&tmp, dest).with_context(|| format!("installing to {}", dest.display()))?;
+        util::atomic_replace(dest, |staged| {
+            fs::copy(&tmp, staged).with_context(|| format!("installing to {}", dest.display()))?;
+            util::make_executable(staged)
+                .with_context(|| format!("chmod +x {}", dest.display()))?;
+            Ok(())
+        })?;
         None
     };
     Ok((filename, version, bundle_dir))

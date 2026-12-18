@@ -1,6 +1,7 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use glob::Pattern;
 use regex::Regex;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -93,7 +94,34 @@ pub fn expand_tilde(p: PathBuf) -> PathBuf {
 
 pub fn make_executable(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let mut perms = std::fs::metadata(path)?.permissions();
+    let mut perms = fs::metadata(path)?.permissions();
     perms.set_mode(0o755);
-    std::fs::set_permissions(path, perms)
+    fs::set_permissions(path, perms)
+}
+
+// write via a sibling temp file in dest's directory and atomically rename into
+// place so overwriting a currently-executing binary never fails with ETXTBSY
+// and interrupted writes never leave a truncated file behind.
+pub fn atomic_replace<F: FnOnce(&Path) -> Result<()>>(dest: &Path, write: F) -> Result<()> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = parent.join(format!(".reap-tmp-{name}-{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    if let Err(e) = write(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        anyhow::Error::new(e).context(format!("installing to {}", dest.display()))
+    })?;
+    Ok(())
+}
+
+pub fn atomic_symlink(target: &Path, link: &Path) -> Result<()> {
+    atomic_replace(link, |tmp| {
+        std::os::unix::fs::symlink(target, tmp)
+            .with_context(|| format!("symlinking {} -> {}", link.display(), target.display()))
+    })
 }

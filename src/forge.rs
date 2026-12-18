@@ -272,7 +272,8 @@ fn resolve_token(explicit: Option<&str>, env: &str) -> Option<String> {
 }
 
 // download follows redirects (github asset urls redirect to a cdn) and streams
-// the body to dest, showing an in-place progress indicator on a tty.
+// the body via a sibling temp file before atomically renaming into dest,
+// showing an in-place progress indicator on a tty.
 pub fn download(url: &str, dest: &Path, label: &str) -> Result<()> {
     let resp = ureq::get(url)
         .set("User-Agent", USER_AGENT)
@@ -282,10 +283,12 @@ pub fn download(url: &str, dest: &Path, label: &str) -> Result<()> {
         .header("Content-Length")
         .and_then(|v| v.parse::<u64>().ok());
     let mut reader = resp.into_reader();
-    let mut file =
-        fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
-    copy_with_progress(&mut reader, &mut file, total, label)
-        .with_context(|| format!("writing {}", dest.display()))
+    crate::util::atomic_replace(dest, |tmp| {
+        let mut file =
+            fs::File::create(tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        copy_with_progress(&mut reader, &mut file, total, label)
+            .with_context(|| format!("writing {}", tmp.display()))
+    })
 }
 
 const PROGRESS_STEP: u64 = 256 * 1024;

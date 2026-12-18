@@ -81,9 +81,14 @@ appimages delivered inside an archive (`foo.AppImage.tar.gz`).
 2. resolve the destination: `-d` file/dir, else `~/.local/bin/<name>`.
 3. print the plan and gate on confirmation (`-y` / `-n`).
 4. fetch the asset, showing a progress indicator on a tty. archives are
-   extracted (shelling out to `tar`/`unzip`) and reduced to their single binary:
-   the `--bin` hint, else the lone executable, else the file matching the
-   package name. `chmod +x` the installed file.
+   extracted (shelling out to `tar`/`unzip`) and reduced to their single binary
+   or installed as a bundle: the `--bin` hint, else the lone runnable
+   executable (ignoring shared libraries and known chromium/gecko helper
+   binaries such as `chrome-sandbox` and `chrome_crashpad_handler`), else the
+   file matching the package or fallback name. single-file installs write via a
+   sibling temp file and `rename(2)` atomically into `dest` (avoiding `ETXTBSY`
+   when replacing a currently-executing binary), and `chmod +x` the installed
+   file.
 5. for appimages (unless `--no-desktop`), integrate a launcher and report the
    paths written.
 6. record all parameters (including the `bin` hint) in the state file.
