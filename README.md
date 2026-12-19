@@ -78,10 +78,13 @@ with a new pattern:
     reap install -a 'Kelivo-*-x86_64.AppImage' -d ~/AppImages/kelivo.appimage \
         github.com/Chevey339/kelivo
 
-list installed packages, inspect one in detail, and remove it:
+list installed packages, inspect one in detail, pause updates without removing
+it, and remove it:
 
     reap list
     reap info tolaria
+    reap disable tolaria     # alias: hold (skipped by `reap update`, shown as [disabled])
+    reap enable tolaria      # alias: unhold
     reap uninstall tolaria
 
 `list` takes an optional path prefix to show only packages installed under it,

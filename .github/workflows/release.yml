@@ -1,36 +1,49 @@
 # publish a github release when a vX.Y.Z tag is pushed. each arch builds natively
 # on its own runner (no cross-compilation); the rust toolchain is pinned by
 # mise.toml so ci matches local builds, and musl-tools provides the musl c
-# compiler the `ring` dependency needs for a static binary.
+# compiler the `ring` dependency needs for a static binary. assets stay bare
+# `reap-<tag>-<target>` binaries so install.sh needs only curl.
 name: release
 
 on:
   push:
     tags:
-      - "v*"
+      - "v[0-9]*.[0-9]*.[0-9]*"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  MISE_AUTO_INSTALL: "0"
 
 jobs:
-  # fail fast if the tag and the crate version disagree, so a release binary's
-  # --version never contradicts its release tag.
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: verify tag matches Cargo.toml version
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: validate tag format and manifest version
         run: |
-          tag="${GITHUB_REF_NAME#v}"
-          crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          if [ "$tag" != "$crate" ]; then
-            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $crate" >&2
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tag $GITHUB_REF_NAME does not match vX.Y.Z" >&2
+            exit 1
+          fi
+          tag_ver="${GITHUB_REF_NAME#v}"
+          pkg_ver="$(python3 -c 'import tomllib; d = tomllib.load(open("Cargo.toml", "rb")); print(d.get("package", {}).get("version") or d.get("workspace", {}).get("package", {}).get("version", ""))')"
+          if [[ "$pkg_ver" != "$tag_ver" ]]; then
+            echo "Cargo.toml version ($pkg_ver) != tag ($GITHUB_REF_NAME)" >&2
             exit 1
           fi
 
   build:
     needs: check
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
@@ -39,42 +52,63 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: rust
+
       - name: install musl toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
-          rustup target add ${{ matrix.target }}
-      - name: build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+          rustup target add "${{ matrix.target }}"
+
+      - name: build release binary
+        run: |
+          remap="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}=/build"
+          export RUSTFLAGS="$remap"
+          cargo build --release --locked --target "${{ matrix.target }}"
+
       - name: package
         run: |
+          mkdir -p dist
           name="reap-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          cp "target/${{ matrix.target }}/release/reap" "$name"
-          strip "$name"
-          sha256sum "$name" > "$name.sha256"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target }}
-          path: |
-            reap-${{ github.ref_name }}-${{ matrix.target }}
-            reap-${{ github.ref_name }}-${{ matrix.target }}.sha256
+          cp "target/${{ matrix.target }}/release/reap" "dist/${name}"
+          strip "dist/${name}"
 
-  release:
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reap-${{ matrix.target }}
+          path: dist/reap-*
+          if-no-files-found: error
+
+  publish:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
-      - name: create release
+
+      - name: write checksums
+        working-directory: dist
+        run: LC_ALL=C sha256sum reap-* > SHA256SUMS
+
+      - name: publish github release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes \
-            dist/*
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$GITHUB_REF_NAME" \
+              --verify-tag \
+              --generate-notes
+          fi

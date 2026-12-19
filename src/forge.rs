@@ -3,6 +3,7 @@ use serde::Deserialize;
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 pub const USER_AGENT: &str = concat!("reap/", env!("CARGO_PKG_VERSION"));
 
@@ -503,33 +504,66 @@ fn gitlab_base(host: &str) -> String {
 pub struct Refused {
     pub url: String,
     pub status: u16,
+    pub detail: Option<String>,
 }
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(
-            f,
-            "forge refused request (status {}, likely rate limited or a bad token): {}\n\
-             supply a token with --token or GITHUB_TOKEN/GITLAB_TOKEN/GITEA_TOKEN",
-            self.status, self.url
-        )
+        match &self.detail {
+            Some(msg) => write!(
+                f,
+                "forge refused request (status {}: {}): {}\n\
+                 supply a token with --token or GITHUB_TOKEN/GITLAB_TOKEN/GITEA_TOKEN",
+                self.status, msg, self.url
+            ),
+            None => write!(
+                f,
+                "forge refused request (status {}, likely rate limited or a bad token): {}\n\
+                 supply a token with --token or GITHUB_TOKEN/GITLAB_TOKEN/GITEA_TOKEN",
+                self.status, self.url
+            ),
+        }
     }
 }
 
 impl std::error::Error for Refused {}
 
+// preserve Authorization across same-host redirects (e.g. a transferred github
+// repo redirecting /repos/<old> -> /repositories/<id> on api.github.com), while
+// still stripping auth on cross-host redirects.
+fn api_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirect_auth_headers(ureq::RedirectAuthHeaders::SameHost)
+            .build()
+    })
+}
+
+fn refusal_detail(resp: ureq::Response) -> Option<String> {
+    let body = resp.into_string().ok()?;
+    let val: serde_json::Value = serde_json::from_str(&body).ok()?;
+    val.get("message")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn get_json<T: serde::de::DeserializeOwned>(url: &str, token: Option<&str>) -> Result<T> {
-    let mut req = ureq::get(url)
+    let mut req = api_agent()
+        .get(url)
         .set("User-Agent", USER_AGENT)
         .set("Accept", "application/json");
     if let Some(tok) = token {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
     let resp = req.call().map_err(|e| match e {
-        ureq::Error::Status(status, _) if REFUSED_STATUSES.contains(&status) => {
+        ureq::Error::Status(status, resp) if REFUSED_STATUSES.contains(&status) => {
             anyhow!(Refused {
                 url: url.to_string(),
                 status,
+                detail: refusal_detail(resp),
             })
         }
         ureq::Error::Status(status, _) => anyhow!("request failed (status {status}): {url}"),

@@ -29,6 +29,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Cmd::List { prefix } => list(prefix),
         Cmd::Info { names } => info(names),
         Cmd::Reintegrate { names } => reintegrate(names, &flags),
+        Cmd::Disable { names } => set_disabled(names, true, &flags),
+        Cmd::Enable { names } => set_disabled(names, false, &flags),
         Cmd::Uninstall { names } => uninstall(names, &flags),
     }
 }
@@ -377,6 +379,7 @@ fn perform_install(p: Plan) -> Result<String> {
             desktop: desktop_recorded,
             desktop_file,
             icon_file,
+            disabled: false,
             installed_at: util::unix_now(),
         },
     )?;
@@ -552,6 +555,7 @@ fn fetch_direct(
             desktop: desktop_recorded,
             desktop_file,
             icon_file,
+            disabled: false,
             installed_at: util::unix_now(),
         },
     )?;
@@ -773,8 +777,12 @@ fn report_failure(failed: &mut Vec<String>, name: &str, e: anyhow::Error) -> Res
 }
 
 // decide whether a package needs updating, reporting its status. none means it
-// is already current.
+// is already current or disabled.
 fn plan_update(name: &str, pkg: &Package, token: Option<&str>) -> Result<Option<Update>> {
+    if pkg.disabled {
+        println!("{name}: skipped (disabled)");
+        return Ok(None);
+    }
     if pkg.direct {
         if direct_up_to_date(pkg) {
             println!("{name}: up to date");
@@ -899,8 +907,9 @@ fn list(prefix: Option<PathBuf>) -> Result<()> {
         if shown > 0 {
             println!();
         }
+        let status = if p.disabled { " [disabled]" } else { "" };
         println!(
-            "{name} {} (installed {})",
+            "{name} {}{status} (installed {})",
             p.tag,
             &util::format_utc(p.installed_at)[..10]
         );
@@ -974,7 +983,38 @@ fn print_package(name: &str, p: &Package) {
     if let Some(i) = &p.icon_file {
         println!("  icon       : {i}");
     }
+    println!("  disabled   : {}", p.disabled);
     println!("  installed  : {}", util::format_utc(p.installed_at));
+}
+
+fn set_disabled(names: Vec<String>, disabled: bool, flags: &Flags) -> Result<()> {
+    let verb = if disabled { "disable" } else { "enable" };
+    let past = if disabled { "disabled" } else { "enabled" };
+    if names.is_empty() {
+        bail!("specify at least one package to {verb}");
+    }
+    let mut s = state::load()?;
+    for name in &names {
+        let Some(pkg) = s.packages.get(name) else {
+            eprintln!("{name}: not installed");
+            continue;
+        };
+        if pkg.disabled == disabled {
+            println!("{name}: already {past}");
+            continue;
+        }
+        println!("{verb} {name}:");
+        println!("  dest : {}", pkg.dest);
+        if !proceed(flags, &format!("{verb} updates for {name}?"))? {
+            continue;
+        }
+        if let Some(pkg) = s.packages.get_mut(name) {
+            pkg.disabled = disabled;
+        }
+        state::save(&s)?;
+        println!("{past} {name}");
+    }
+    Ok(())
 }
 
 fn uninstall(names: Vec<String>, flags: &Flags) -> Result<()> {
@@ -1539,15 +1579,15 @@ mod tests {
 
     #[test]
     fn list_prefix_matches_on_path_boundaries() {
-        let bin = Path::new("/home/u/.local/bin");
-        assert!(under_prefix("/home/u/.local/bin/maki", bin));
-        assert!(under_prefix("/home/u/.local/bin", bin));
+        let bin = Path::new("/opt/u/.local/bin");
+        assert!(under_prefix("/opt/u/.local/bin/maki", bin));
+        assert!(under_prefix("/opt/u/.local/bin", bin));
         assert!(under_prefix(
-            "/home/u/.local/bin/maki",
-            Path::new("/home/u/.local/bin/")
+            "/opt/u/.local/bin/maki",
+            Path::new("/opt/u/.local/bin/")
         ));
-        assert!(!under_prefix("/home/u/.local/binary/x", bin));
-        assert!(!under_prefix("/home/u/AppImages/x.appimage", bin));
+        assert!(!under_prefix("/opt/u/.local/binary/x", bin));
+        assert!(!under_prefix("/opt/u/AppImages/x.appimage", bin));
     }
 
     #[test]

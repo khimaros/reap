@@ -95,7 +95,10 @@ appimages delivered inside an archive (`foo.AppImage.tar.gz`).
 
 `update` reconstructs each repo from the stored url and forge, refetches the
 latest release, and re-runs the same install path with the stored match,
-destination, and desktop choice. only packages whose tag changed are touched.
+destination, and desktop choice. packages marked `disabled: true` (via
+`disable`/`hold` or by editing `state.json`) are skipped without contacting the
+upstream source and reported as `<name>: skipped (disabled)`; `enable`/`unhold`
+clears the flag. only packages whose tag changed are touched.
 each package is planned and applied independently: a failure is reported as
 `error: <name>: ...` and skipped, and the command exits nonzero after the rest
 have been processed. the exception is a forge api refusing the client (401, 403,
@@ -199,17 +202,27 @@ bundles in `$XDG_DATA_HOME/reap/bundles`, launchers in
 
 ## releases
 
-pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`: a `check` job fails
-the release if the tag does not match the `Cargo.toml` version; a `build` matrix
-compiles a static binary natively on each arch (`x86_64-unknown-linux-musl` on an
-x86_64 runner, `aarch64-unknown-linux-musl` on an arm runner) and publishes the
-stripped binary as `reap-<tag>-<target>` plus a `.sha256`; a `release` job uploads
-them to a github release with `gh`. the rust toolchain is pinned in `mise.toml`
-(installed by jdx/mise-action) so ci matches local builds, and `musl-tools`
-supplies the musl c compiler the `ring` dependency needs for a fully static binary.
-asset names use the `reap-<tag>-<target-triple>` convention reap's own selector
-understands (a bare binary is downloaded directly, no extraction), so
-`reap install github.com/khimaros/reap` picks the host build with no `-a`.
+pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml` (triggered by the
+glob `v[0-9]*.[0-9]*.[0-9]*` with all third-party actions pinned to 40-char
+commit shas, `concurrency` per tag, and read-only top-level permissions): a
+`check` job validates the exact `^v[0-9]+\.[0-9]+\.[0-9]+$` regex and verifies
+that `Cargo.toml`'s version matches `${GITHUB_REF_NAME#v}`; a `build` matrix
+compiles a static binary natively on each arch (`x86_64-unknown-linux-musl` on
+an x86_64 runner, `aarch64-unknown-linux-musl` on an arm runner) with `--locked`
+and `--remap-path-prefix` and stages the stripped binary as
+`reap-<tag>-<target>`; a `publish` job writes a sorted `SHA256SUMS` file and
+creates or updates the github release with `gh`. `--version` and `USER_AGENT`
+use standard `CARGO_PKG_VERSION`, and `make bump` (`scripts/bump.py`, file-only
+with no git mutations, defaulting to `LEVEL=minor` or accepting
+`LEVEL=patch|minor|major` / `VERSION=X.Y.Z`) updates `Cargo.toml` and patches
+local `[[package]]` entries directly in `Cargo.lock` without invoking `cargo`. the rust toolchain is pinned in
+`mise.toml` (installed with `MISE_AUTO_INSTALL=0` and `install_args: rust`) so
+ci matches local builds, and `musl-tools` supplies the musl c compiler the
+`ring` dependency needs for a fully static binary. asset names stay bare
+`reap-<tag>-<target-triple>` binaries so `install.sh` needs only `curl` and
+`reap install github.com/khimaros/reap` picks the host build with no `-a`
+(ignoring `SHA256SUMS`). `tests/test_release_workflow.py` validates the
+workflow invariants and `scripts/bump.py` during `make precommit`.
 
 `install.sh` is a `curl | bash` bootstrap: it detects the host target, resolves the
 latest tag from the `/releases/latest` redirect (or honors `REAP_VERSION`),

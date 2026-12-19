@@ -792,6 +792,50 @@ JSON
     check "busyarc updated to v2.0.0" 'grep -q "busyarc-2.0.0.tar.gz" "$STATE_FILE"'
     "$REAP" uninstall -y busybin busyarc >/dev/null
 
+    log "disable/enable skips packages during update without uninstalling them"
+    write_archive_release "3.0.0"
+    check "dry-run disable changes nothing" \
+        '"$REAP" -n disable tool >/dev/null 2>&1 && ! grep -q "\"disabled\": true" "$STATE_FILE"'
+    check "disable marks package disabled" \
+        '"$REAP" disable -y tool >/dev/null 2>&1 && grep -q "\"disabled\": true" "$STATE_FILE"'
+    out="$("$REAP" list)"
+    check "list still shows disabled package" '[[ "$out" == *"tool"* ]]'
+    check "list marks package disabled" '[[ "$out" == *"[disabled]"* ]]'
+    out="$("$REAP" info tool)"
+    check "info shows disabled true" '[[ "$out" == *"disabled"* && "$out" == *"true"* ]]'
+    # break upstream for tool to prove disabled packages are skipped without contacting the forge.
+    echo 500 > "$SERVE_ROOT/repos/acme/tool/releases/latest.status"
+    out="$("$REAP" update -y tool 2>&1 || true)"
+    check "update skips disabled package with status line" '[[ "$out" == *"tool: skipped (disabled)"* ]]'
+    check "update of disabled package exits zero" '"$REAP" update -y tool >/dev/null 2>&1'
+    check "disabled package kept old version" '[ "$("$BIN_DIR/tool")" = "tool 2.2.0" ]'
+    rm -f "$SERVE_ROOT/repos/acme/tool/releases/latest.status"
+    check "enable re-enables package" \
+        '"$REAP" enable -y tool >/dev/null 2>&1 && ! grep -q "\"disabled\": true" "$STATE_FILE"'
+    out="$("$REAP" list)"
+    check_not "list clears disabled marker after enable" '[[ "$out" == *"[disabled]"* ]]'
+    "$REAP" update -y tool >/dev/null
+    check "re-enabled package updates normally" '[ "$("$BIN_DIR/tool")" = "tool 3.0.0" ]'
+    check "hold/unhold aliases work" \
+        '"$REAP" hold -y tool >/dev/null 2>&1 && grep -q "\"disabled\": true" "$STATE_FILE" && "$REAP" unhold -y tool >/dev/null 2>&1 && ! grep -q "\"disabled\": true" "$STATE_FILE"'
+
+    log "bearer token survives same-host redirects for transferred repositories"
+    moved_api="$SERVE_ROOT/repos/neworg/moved/releases/latest"
+    mkdir -p "$(dirname "$moved_api")" "$SERVE_ROOT/assets"
+    printf '#!/bin/sh\necho moved-1.0.0\n' > "$SERVE_ROOT/assets/moved-1.0.0"
+    cat > "$moved_api" <<JSON
+{ "tag_name": "v1.0.0", "assets": [
+  {"name": "moved-1.0.0", "browser_download_url": "http://127.0.0.1:${PORT}/assets/moved-1.0.0", "size": 1}
+]}
+JSON
+    printf 'Bearer secret-pat-token\n' > "${moved_api}.auth"
+    check "install across same-host repo redirect keeps auth header" \
+        'GITHUB_TOKEN=secret-pat-token "$REAP" install -y "https://github.com/oldorg/moved" >/dev/null 2>&1'
+    check "transferred repo binary installed" '[ -x "$BIN_DIR/moved" ]'
+    check "update across same-host repo redirect keeps auth header" \
+        'GITHUB_TOKEN=secret-pat-token "$REAP" update -y moved >/dev/null 2>&1'
+    "$REAP" uninstall -y moved >/dev/null 2>&1 || true
+
     echo
     log "results: $PASS passed, $FAIL failed"
     [ "$FAIL" -eq 0 ]

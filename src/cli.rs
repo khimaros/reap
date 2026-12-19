@@ -56,6 +56,18 @@ pub enum Cmd {
         /// package names (default: all appimage packages)
         names: Vec<String>,
     },
+    /// skip updates for installed packages without uninstalling them
+    #[command(visible_alias = "hold")]
+    Disable {
+        /// package names to disable
+        names: Vec<String>,
+    },
+    /// re-enable updates for disabled packages
+    #[command(visible_alias = "unhold")]
+    Enable {
+        /// package names to enable
+        names: Vec<String>,
+    },
     /// remove an installed package and its launcher
     #[command(visible_alias = "remove")]
     Uninstall {

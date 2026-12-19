@@ -44,6 +44,9 @@ pub struct Package {
     pub desktop_file: Option<String>,
     #[serde(default)]
     pub icon_file: Option<String>,
+    // skip this package during `update` without uninstalling it.
+    #[serde(default)]
+    pub disabled: bool,
     #[serde(default)]
     pub installed_at: u64,
 }

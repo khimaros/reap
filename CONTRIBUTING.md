@@ -25,6 +25,7 @@ end-to-end integration tests are preferred over unit tests. the suite lives in
 needs `python3` and no network access.
 
     make test
+    make test-e2e
 
 ## before committing
 
