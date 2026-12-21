@@ -47,6 +47,10 @@ pub struct Package {
     // skip this package during `update` without uninstalling it.
     #[serde(default)]
     pub disabled: bool,
+    // per-package minimum release age override during `update` (e.g. "0", "24h");
+    // overrides the global --min-age / REAP_MIN_AGE unless --force is passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_age: Option<String>,
     #[serde(default)]
     pub installed_at: u64,
 }
@@ -82,6 +86,7 @@ pub fn load() -> Result<State> {
 }
 
 pub fn save(state: &State) -> Result<()> {
+    config::guard_write(None, &[])?;
     let path = config::state_file()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;

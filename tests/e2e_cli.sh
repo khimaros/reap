@@ -15,7 +15,13 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
-REAP="${REAP:-./target/debug/reap}"
+if [ -z "${REAP:-}" ]; then
+    if [ -x ./target/release/reap ]; then
+        REAP=./target/release/reap
+    else
+        REAP=./target/debug/reap
+    fi
+fi
 INSTALL_SH="$(dirname "$0")/../install.sh"
 TEST_DIR="$(mktemp -d /tmp/reap-e2e-XXXXXX)"
 SERVE_ROOT="$TEST_DIR/serve"
@@ -59,14 +65,37 @@ trap cleanup EXIT
 check() { if eval "$2"; then pass "$1"; else fail "$1"; fi; }
 check_not() { if eval "$2"; then fail "$1"; else pass "$1"; fi; }
 
+APPIMAGE_EXEC_CANARY="$TEST_DIR/appimage-was-executed"
+
+build_squashfs_appimage() {
+    # build a real type-2 appimage (executable header + squashfs payload) where
+    # executing the binary trips $APPIMAGE_EXEC_CANARY and fails, proving reap
+    # inspects and extracts the squashfs passively without running untrusted code.
+    local src_dir="$1" out="$2" header_mode="${3:-canary}"
+    local sqfs="$TEST_DIR/payload.sqfs"
+    rm -f "$sqfs"
+    mksquashfs "$src_dir" "$sqfs" -noappend -quiet >/dev/null
+    if [ "$header_mode" = "elf" ]; then
+        cat "$(type -P false)" "$sqfs" > "$out"
+    else
+        {
+            printf '#!/usr/bin/env bash\ntouch "%s"\nexit 99\n' "$APPIMAGE_EXEC_CANARY"
+            cat "$sqfs"
+        } > "$out"
+    fi
+    rm -f "$sqfs"
+    chmod +x "$out"
+}
+
 make_appimage() {
-    # a fake appimage that, like the real type-2 runtime, can extract its
-    # contents (a .desktop and an icon) in response to --appimage-extract.
-    cat > "$1" <<'APPIMAGE'
-#!/usr/bin/env bash
-if [ "${1:-}" = "--appimage-extract" ]; then
-    mkdir -p squashfs-root
-    cat > squashfs-root/tolaria.desktop <<DESKTOP
+    # real squashfs-backed appimage containing a .desktop entry and icons
+    # (low-res top-level + .DirIcon next to 256/512 png and scalable svg).
+    local stage="$TEST_DIR/appimage-stage"
+    rm -rf "$stage"
+    mkdir -p "$stage/usr/share/icons/hicolor/256x256/apps" \
+             "$stage/usr/share/icons/hicolor/512x512/apps" \
+             "$stage/usr/share/icons/hicolor/scalable/apps"
+    cat > "$stage/tolaria.desktop" <<'DESKTOP'
 [Desktop Entry]
 Type=Application
 Name=Tolaria
@@ -74,42 +103,28 @@ Exec=AppRun %U
 Icon=tolaria
 Categories=Utility;
 DESKTOP
-    # mimic a real appimage icon layout: a low-res top-level icon and .DirIcon
-    # thumbnail next to full-size and scalable icons under usr/share/icons.
-    printf 'low-res-png' > squashfs-root/tolaria.png
-    cp squashfs-root/tolaria.png squashfs-root/.DirIcon
-    mkdir -p squashfs-root/usr/share/icons/hicolor/256x256/apps
-    mkdir -p squashfs-root/usr/share/icons/hicolor/512x512/apps
-    mkdir -p squashfs-root/usr/share/icons/hicolor/scalable/apps
-    printf 'png-256' > squashfs-root/usr/share/icons/hicolor/256x256/apps/tolaria.png
-    printf 'png-512' > squashfs-root/usr/share/icons/hicolor/512x512/apps/tolaria.png
-    printf '<svg>scalable</svg>' > squashfs-root/usr/share/icons/hicolor/scalable/apps/tolaria.svg
-    exit 0
-fi
-echo "tolaria fake appimage"
-APPIMAGE
-    chmod +x "$1"
+    printf 'low-res-png' > "$stage/tolaria.png"
+    ln -s tolaria.png "$stage/.DirIcon"
+    printf 'png-256' > "$stage/usr/share/icons/hicolor/256x256/apps/tolaria.png"
+    printf 'png-512' > "$stage/usr/share/icons/hicolor/512x512/apps/tolaria.png"
+    printf '<svg>scalable</svg>' > "$stage/usr/share/icons/hicolor/scalable/apps/tolaria.svg"
+    build_squashfs_appimage "$stage" "$1" "${2:-canary}"
 }
 
 make_png_appimage() {
     # an appimage whose only icon is a png (no svg), to exercise the png path.
-    cat > "$1" <<'APPIMAGE'
-#!/usr/bin/env bash
-if [ "${1:-}" = "--appimage-extract" ]; then
-    mkdir -p squashfs-root/usr/share/icons/hicolor/256x256/apps
-    cat > squashfs-root/bigicon.desktop <<DESKTOP
+    local stage="$TEST_DIR/png-appimage-stage"
+    rm -rf "$stage"
+    mkdir -p "$stage/usr/share/icons/hicolor/256x256/apps"
+    cat > "$stage/bigicon.desktop" <<'DESKTOP'
 [Desktop Entry]
 Type=Application
 Name=BigIcon
 Exec=AppRun
 Icon=bigicon
 DESKTOP
-    printf 'png-bytes' > squashfs-root/usr/share/icons/hicolor/256x256/apps/bigicon.png
-    exit 0
-fi
-echo "bigicon fake appimage"
-APPIMAGE
-    chmod +x "$1"
+    printf 'png-bytes' > "$stage/usr/share/icons/hicolor/256x256/apps/bigicon.png"
+    build_squashfs_appimage "$stage" "$1" "elf"
 }
 
 write_release() {
@@ -262,13 +277,13 @@ write_reap_release() {
     local api="$SERVE_ROOT/repos/khimaros/reap/releases/latest"
     mkdir -p "$dl" "$(dirname "$api")"
     cp "$REAP" "$dl/reap-$ver-$host"
-    sha256sum "$dl/reap-$ver-$host" > "$dl/reap-$ver-$host.sha256"
+    sha256sum "$dl/reap-$ver-$host" > "$dl/SHA256SUMS"
     local base="http://127.0.0.1:${PORT}/khimaros/reap/releases/download/$ver"
     cat > "$api" <<JSON
 { "tag_name": "$ver", "assets": [
   {"name": "reap-$ver-$host", "browser_download_url": "$base/reap-$ver-$host", "size": 1},
   {"name": "reap-$ver-$other", "browser_download_url": "$base/reap-$ver-$other", "size": 1},
-  {"name": "reap-$ver-$host.sha256", "browser_download_url": "$base/reap-$ver-$host.sha256", "size": 1}
+  {"name": "SHA256SUMS", "browser_download_url": "$base/SHA256SUMS", "size": 1}
 ]}
 JSON
 }
@@ -750,6 +765,121 @@ DESKTOP
     check_not "embedded launcher removed" '[ -e "$APPS_DIR/reap-deskapp.desktop" ]'
     check_not "embedded icon removed" '[ -e "$ICONS_DIR/deskapp.svg" ]'
 
+    log "flutter linux bundle auto-integrates desktop launcher and discovers flutter_assets icon"
+    stage="$TEST_DIR/flutter-stage"; rm -rf "$stage"
+    mkdir -p "$stage/kelivo/lib" "$stage/kelivo/data/flutter_assets/assets/icons"
+    printf '#!/bin/sh\necho kelivo-ok\n' > "$stage/kelivo/kelivo"
+    chmod +x "$stage/kelivo/kelivo"
+    printf 'flutter-so' > "$stage/kelivo/lib/libflutter_linux_gtk.so"
+    printf 'kelivo-png-bytes' > "$stage/kelivo/data/flutter_assets/assets/icons/kelivo.png"
+    printf 'app-icon-bytes' > "$stage/kelivo/data/flutter_assets/assets/app_icon.png"
+    tar -C "$stage" -czf "$SERVE_ROOT/assets/kelivo-1.0.0.tar.gz" kelivo
+    "$REAP" install -y --name kelivo \
+        "http://127.0.0.1:${PORT}/assets/kelivo-1.0.0.tar.gz" >/dev/null
+    check "flutter bundle auto-creates desktop launcher" '[ -e "$APPS_DIR/reap-kelivo.desktop" ]'
+    check "flutter bundle discovers pkg icon under data/flutter_assets" '[ -e "$ICONS_DIR/kelivo.png" ]'
+    check "flutter bundle prefers pkg icon bytes" '[ "$(cat "$ICONS_DIR/kelivo.png")" = "kelivo-png-bytes" ]'
+    check "flutter launcher Icon points at extracted icon" 'grep -q "^Icon=$ICONS_DIR/kelivo.png$" "$APPS_DIR/reap-kelivo.desktop"'
+    rm -f "$stage/kelivo/data/flutter_assets/assets/icons/kelivo.png"
+    tar -C "$stage" -czf "$SERVE_ROOT/assets/kelivo-fallback-1.0.0.tar.gz" kelivo
+    "$REAP" install -y --name kelivofb \
+        "http://127.0.0.1:${PORT}/assets/kelivo-fallback-1.0.0.tar.gz" >/dev/null
+    check "flutter bundle falls back to app_icon.png" '[ -e "$ICONS_DIR/kelivofb.png" ]'
+    check "flutter fallback icon has app_icon bytes" '[ "$(cat "$ICONS_DIR/kelivofb.png")" = "app-icon-bytes" ]'
+    check "flutter fallback launcher Icon points at icon" 'grep -q "^Icon=$ICONS_DIR/kelivofb.png$" "$APPS_DIR/reap-kelivofb.desktop"'
+    "$REAP" uninstall -y kelivo kelivofb >/dev/null
+
+    log "auto-selection prefers native linux tarball over appimage (with -a override)"
+    dual_arch="$(uname -m)"
+    dual_tar="dual-1.0.0-${dual_arch}-linux.tar.gz"
+    dual_ai="dual-1.0.0-${dual_arch}.AppImage"
+    dual_stage="$TEST_DIR/dual-stage"; rm -rf "$dual_stage"; mkdir -p "$dual_stage/dual"
+    printf '#!/bin/sh\necho dual-tar\n' > "$dual_stage/dual/dual"
+    chmod +x "$dual_stage/dual/dual"
+    tar -C "$dual_stage" -czf "$SERVE_ROOT/assets/$dual_tar" dual
+    make_appimage "$SERVE_ROOT/assets/$dual_ai"
+    dual_dir="$SERVE_ROOT/repos/acme/dual/releases"
+    mkdir -p "$dual_dir/tags"
+    dual_json=$(cat <<JSON
+{ "tag_name": "v1.0.0", "assets": [
+  {"name": "${dual_ai}", "browser_download_url": "http://127.0.0.1:${PORT}/assets/${dual_ai}", "size": 8},
+  {"name": "${dual_tar}", "browser_download_url": "http://127.0.0.1:${PORT}/assets/${dual_tar}", "size": 8}
+]}
+JSON
+)
+    printf '%s\n' "$dual_json" > "$dual_dir/latest"
+    printf '%s\n' "$dual_json" > "$dual_dir/tags/v1.0.0"
+    out="$("$REAP" query "https://github.com/acme/dual/releases/tag/v1.0.0")"
+    check "query marks native tarball as default over appimage" '[[ "$out" == *"* ${dual_tar}"* ]]'
+    check "install auto-selects native tarball over appimage" \
+        '"$REAP" install -y "https://github.com/acme/dual" >/dev/null 2>&1 && [ "$("$BIN_DIR/dual")" = "dual-tar" ]'
+    check "explicit -a still installs appimage when tarball exists" \
+        '"$REAP" install -y --name dual-ai -a "*.AppImage" "https://github.com/acme/dual" >/dev/null 2>&1 && [ -x "$BIN_DIR/dual-ai" ]'
+    "$REAP" uninstall -y dual dual-ai >/dev/null 2>&1 || true
+
+    log "passive appimage abi-clash warning and native tarball switch hint"
+    abi_stage="$TEST_DIR/abi-stage"; rm -rf "$abi_stage"
+    mkdir -p "$abi_stage/usr/lib"
+    cat > "$abi_stage/abiapp.desktop" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=AbiApp
+Exec=AppRun
+Icon=abiapp
+DESKTOP
+    printf 'glib-so' > "$abi_stage/usr/lib/libglib-2.0.so.0"
+    printf 'rsvg-so' > "$abi_stage/usr/lib/librsvg-2.so.2"
+    abi_ai="abiapp-1.2.3-${dual_arch}.AppImage"
+    abi_tar="abiapp-1.2.3-${dual_arch}-linux.tar.gz"
+    build_squashfs_appimage "$abi_stage" "$SERVE_ROOT/assets/$abi_ai" "canary"
+    cp "$SERVE_ROOT/assets/$dual_tar" "$SERVE_ROOT/assets/$abi_tar"
+    abi_dir="$SERVE_ROOT/repos/acme/abiapp/releases"
+    mkdir -p "$abi_dir"
+    cat > "$abi_dir/latest" <<JSON
+{ "tag_name": "v1.2.3", "assets": [
+  {"name": "${abi_ai}", "browser_download_url": "http://127.0.0.1:${PORT}/assets/${abi_ai}", "size": 8},
+  {"name": "${abi_tar}", "browser_download_url": "http://127.0.0.1:${PORT}/assets/${abi_tar}", "size": 8}
+]}
+JSON
+    "$REAP" install -y -a '*.AppImage' "https://github.com/acme/abiapp" >"$TEST_DIR/abi.out" 2>"$TEST_DIR/abi.err"
+    check "abi warning flags bundled libglib without gio/modules" 'grep -q "libglib-2.0.so" "$TEST_DIR/abi.err"'
+    check "abi warning flags bundled librsvg without pixbuf loaders" 'grep -q "librsvg-2.so" "$TEST_DIR/abi.err"'
+    check "abi warning hints native tarball switch command" 'grep -q "reap install -a" "$TEST_DIR/abi.err" && grep -q "tar.gz" "$TEST_DIR/abi.err"'
+    # now bundle matching gio/modules + libpixbufloader -> no warning
+    mkdir -p "$abi_stage/usr/lib/gio/modules" "$abi_stage/usr/lib/gdk-pixbuf-2.0/loaders"
+    printf 'gvfs' > "$abi_stage/usr/lib/gio/modules/libgvfsdbus.so"
+    printf 'loader' > "$abi_stage/usr/lib/gdk-pixbuf-2.0/loaders/libpixbufloader-svg.so"
+    abi_ok="abiok-1.2.3-${dual_arch}.AppImage"
+    build_squashfs_appimage "$abi_stage" "$SERVE_ROOT/assets/$abi_ok" "canary"
+    "$REAP" install -y --name abiok "http://127.0.0.1:${PORT}/assets/${abi_ok}" >"$TEST_DIR/abiok.out" 2>"$TEST_DIR/abiok.err"
+    check_not "complete appimage with gio/modules and pixbuf loaders emits no abi warning" \
+        'grep -q "libglib-2.0.so\|librsvg-2.so" "$TEST_DIR/abiok.err"'
+    "$REAP" uninstall -y abiapp abiok >/dev/null 2>&1 || true
+
+    log "generic bundle icon discovery skips noise dirs and ranks candidates"
+    gstage="$TEST_DIR/gen-stage"; rm -rf "$gstage"
+    mkdir -p "$gstage/genapp/lib" \
+             "$gstage/genapp/node_modules/pkg" \
+             "$gstage/genapp/docs" \
+             "$gstage/genapp/share/brand"
+    printf '#!/bin/sh\necho genapp-ok\n' > "$gstage/genapp/genapp"
+    chmod +x "$gstage/genapp/genapp"
+    printf 'gtk-so' > "$gstage/genapp/lib/libgtk-3.so.0"
+    printf '<svg>noise-nm</svg>' > "$gstage/genapp/node_modules/pkg/genapp.svg"
+    printf '<svg>noise-doc</svg>' > "$gstage/genapp/docs/genapp.svg"
+    printf 'logo-bytes' > "$gstage/genapp/share/brand/logo.png"
+    printf 'icon-bytes' > "$gstage/genapp/share/brand/icon.png"
+    tar -C "$gstage" -czf "$SERVE_ROOT/assets/genapp-1.0.0.tar.gz" genapp
+    "$REAP" install -y --name genapp "http://127.0.0.1:${PORT}/assets/genapp-1.0.0.tar.gz" >/dev/null
+    check "generic bundle skips node_modules/docs and picks icon over logo" \
+        '[ -e "$ICONS_DIR/genapp.png" ] && [ "$(cat "$ICONS_DIR/genapp.png")" = "icon-bytes" ]'
+    printf 'bin-stem-bytes' > "$gstage/genapp/share/brand/genapp.png"
+    tar -C "$gstage" -czf "$SERVE_ROOT/assets/genapp-alias-1.0.0.tar.gz" genapp
+    "$REAP" install -y --name myalias --bin genapp "http://127.0.0.1:${PORT}/assets/genapp-alias-1.0.0.tar.gz" >/dev/null
+    check "generic bundle matches binary stem when package is aliased" \
+        '[ -e "$ICONS_DIR/myalias.png" ] && [ "$(cat "$ICONS_DIR/myalias.png")" = "bin-stem-bytes" ]'
+    "$REAP" uninstall -y genapp myalias >/dev/null 2>&1 || true
+
     log "updating currently-executing elf binaries avoids ETXTBSY"
     sleep_bin="$(command -v sleep)"
     write_busy_releases() {
@@ -799,8 +929,33 @@ JSON
     check "disable marks package disabled" \
         '"$REAP" disable -y tool >/dev/null 2>&1 && grep -q "\"disabled\": true" "$STATE_FILE"'
     out="$("$REAP" list)"
-    check "list still shows disabled package" '[[ "$out" == *"tool"* ]]'
-    check "list marks package disabled" '[[ "$out" == *"[disabled]"* ]]'
+    check "default list hides disabled package" '[[ "$out" != *"$BIN_DIR/tool"* && "$out" == *"wrapped"* ]]'
+    check "default list notes hidden disabled packages" '[[ "$out" == *"1 disabled"* && "$out" == *"--all"* ]]'
+    out="$("$REAP" list --all 2>&1 || true)"
+    check "list --all shows disabled package" '[[ "$out" == *"$BIN_DIR/tool"* && "$out" == *"wrapped"* ]]'
+    check "list --all marks package disabled" '[[ "$out" == *"[disabled]"* ]]'
+    out="$("$REAP" list -a 2>&1 || true)"
+    check "list -a alias shows disabled package" '[[ "$out" == *"$BIN_DIR/tool"* && "$out" == *"[disabled]"* ]]'
+    out="$("$REAP" list --enabled 2>&1 || true)"
+    check "list --enabled excludes disabled package" '[[ "$out" != *"$BIN_DIR/tool"* && "$out" == *"wrapped"* ]]'
+    out="$("$REAP" list --disabled 2>&1 || true)"
+    check "list --disabled shows only disabled package" '[[ "$out" == *"$BIN_DIR/tool"* && "$out" != *"wrapped"* ]]'
+    out="$("$REAP" list "$BIN_DIR/" 2>&1 || true)"
+    check "default list composes with prefix and hides disabled" '[[ "$out" == *"wrapped"* && "$out" != *"$BIN_DIR/tool"* && "$out" != *"mytol.appimage"* && "$out" == *"1 disabled"* ]]'
+    out="$("$REAP" list --all "$BIN_DIR/" 2>&1 || true)"
+    check "list --all composes with prefix" '[[ "$out" == *"wrapped"* && "$out" == *"$BIN_DIR/tool"* && "$out" != *"mytol.appimage"* ]]'
+    out="$("$REAP" list --disabled "$TEST_DIR/custom/" 2>&1 || true)"
+    check "list --disabled with non-matching prefix reports none" '[[ "$out" == *"no disabled packages under"* ]]'
+    if "$REAP" list --all --disabled >/dev/null 2>&1; then
+        fail "list --all --disabled must fail as mutually exclusive"
+    else
+        pass "list --all --disabled fails as mutually exclusive"
+    fi
+    if "$REAP" list --enabled --disabled >/dev/null 2>&1; then
+        fail "list --enabled --disabled must fail as mutually exclusive"
+    else
+        pass "list --enabled --disabled fails as mutually exclusive"
+    fi
     out="$("$REAP" info tool)"
     check "info shows disabled true" '[[ "$out" == *"disabled"* && "$out" == *"true"* ]]'
     # break upstream for tool to prove disabled packages are skipped without contacting the forge.
@@ -813,7 +968,10 @@ JSON
     check "enable re-enables package" \
         '"$REAP" enable -y tool >/dev/null 2>&1 && ! grep -q "\"disabled\": true" "$STATE_FILE"'
     out="$("$REAP" list)"
-    check_not "list clears disabled marker after enable" '[[ "$out" == *"[disabled]"* ]]'
+    check "default list shows re-enabled package" '[[ "$out" == *"$BIN_DIR/tool"* ]]'
+    check_not "list clears disabled marker after enable" '[[ "$out" == *"[disabled]"* || "$out" == *"hidden"* ]]'
+    out="$("$REAP" list --disabled 2>&1 || true)"
+    check "list --disabled with none disabled reports none" '[[ "$out" == *"no disabled packages"* ]]'
     "$REAP" update -y tool >/dev/null
     check "re-enabled package updates normally" '[ "$("$BIN_DIR/tool")" = "tool 3.0.0" ]'
     check "hold/unhold aliases work" \
@@ -835,6 +993,175 @@ JSON
     check "update across same-host repo redirect keeps auth header" \
         'GITHUB_TOKEN=secret-pat-token "$REAP" update -y moved >/dev/null 2>&1'
     "$REAP" uninstall -y moved >/dev/null 2>&1 || true
+
+    log "passive appimage integration never executed any downloaded appimage"
+    check_not "appimage binary was never executed during install/update/reintegrate" \
+        '[ -e "$APPIMAGE_EXEC_CANARY" ]'
+
+    log "release cooldown (--min-age / REAP_MIN_AGE / --force)"
+    iso_hours_ago() {
+        python3 -c "import datetime as dt; t = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=$1); print(t.strftime('%Y-%m-%dT%H:%M:%SZ'))"
+    }
+    write_cooldown_release() {
+        local ver="$1" hours_ago="$2"
+        local pub; pub="$(iso_hours_ago "$hours_ago")"
+        local rel="$SERVE_ROOT/repos/acme/cooldown/releases/latest"
+        mkdir -p "$(dirname "$rel")" "$SERVE_ROOT/assets"
+        printf '#!/bin/sh\necho "cooldown %s"\n' "$ver" > "$SERVE_ROOT/assets/cooldown-${ver}"
+        cat > "$rel" <<JSON
+{
+  "tag_name": "v${ver}",
+  "published_at": "${pub}",
+  "assets": [
+    {"name": "cooldown-${ver}", "browser_download_url": "http://127.0.0.1:${PORT}/assets/cooldown-${ver}", "size": 1}
+  ]
+}
+JSON
+    }
+    write_cooldown_release "1.0.0" 240
+    "$REAP" install -y "https://github.com/acme/cooldown" >/dev/null
+    check "cooldown initial install succeeded" '[ "$("$BIN_DIR/cooldown")" = "cooldown 1.0.0" ]'
+
+    write_cooldown_release "2.0.0" 2
+    out="$("$REAP" update -y --min-age 72h cooldown 2>&1 || true)"
+    check "update --min-age 72h skips fresh release" '[[ "$out" == *"skipped"* && "$out" == *"min-age"* ]]'
+    check "update --min-age 72h exits zero" '"$REAP" update -y --min-age 72h cooldown >/dev/null 2>&1'
+    check "fresh release was not installed" '[ "$("$BIN_DIR/cooldown")" = "cooldown 1.0.0" ]'
+
+    out="$(REAP_MIN_AGE=72h "$REAP" update -y cooldown 2>&1 || true)"
+    check "REAP_MIN_AGE=72h skips fresh release" '[[ "$out" == *"skipped"* && "$out" == *"min-age"* ]]'
+    check "REAP_MIN_AGE kept old version" '[ "$("$BIN_DIR/cooldown")" = "cooldown 1.0.0" ]'
+
+    check "--min-age 0 overrides REAP_MIN_AGE" \
+        'REAP_MIN_AGE=72h "$REAP" update -y --min-age 0 cooldown >/dev/null 2>&1'
+    check "--min-age 0 installed fresh release" '[ "$("$BIN_DIR/cooldown")" = "cooldown 2.0.0" ]'
+
+    write_cooldown_release "3.0.0" 2
+    check "--force overrides REAP_MIN_AGE" \
+        'REAP_MIN_AGE=72h "$REAP" update -y --force cooldown >/dev/null 2>&1'
+    check "--force installed fresh release" '[ "$("$BIN_DIR/cooldown")" = "cooldown 3.0.0" ]'
+
+    write_cooldown_release "4.0.0" 100
+    check "REAP_MIN_AGE=72h allows mature release" \
+        'REAP_MIN_AGE=72h "$REAP" update -y cooldown >/dev/null 2>&1'
+    check "mature release was installed" '[ "$("$BIN_DIR/cooldown")" = "cooldown 4.0.0" ]'
+
+    if "$REAP" update -y --min-age 72 cooldown >/dev/null 2>&1; then
+        fail "invalid bare duration without unit must fail"
+    else
+        pass "invalid bare duration without unit fails"
+    fi
+    "$REAP" uninstall -y cooldown >/dev/null 2>&1 || true
+
+    log "per-package min_age cooldown overrides (install --min-age / reap set)"
+    write_cooldown_release "1.0.0" 240
+    "$REAP" install -y --min-age 0 "https://github.com/acme/cooldown" >/dev/null
+    out="$("$REAP" info cooldown)"
+    check "install --min-age records per-package min_age in info" '[[ "$out" == *"min-age"* && "$out" == *"0"* ]]'
+    check "install --min-age records per-package min_age in state" 'grep -q "\"min_age\": \"0\"" "$STATE_FILE"'
+
+    write_cooldown_release "2.0.0" 2
+    check "per-package min_age=0 overrides global --min-age 72h" \
+        '"$REAP" update -y --min-age 72h cooldown >/dev/null 2>&1'
+    check "per-package min_age=0 installed fresh v2.0.0" '[ "$("$BIN_DIR/cooldown")" = "cooldown 2.0.0" ]'
+    check "per-package min_age survives update" 'grep -q "\"min_age\": \"0\"" "$STATE_FILE"'
+
+    check "reap set updates per-package min_age to 24h" \
+        '"$REAP" set -y cooldown --min-age 24h >/dev/null 2>&1'
+    out="$("$REAP" list)"
+    check "list displays per-package min-age badge" '[[ "$out" == *"[min-age 24h]"* ]]'
+    write_cooldown_release "3.0.0" 2
+    out="$("$REAP" update -y cooldown 2>&1 || true)"
+    check "per-package min_age=24h holds back fresh release even without global flag" \
+        '[[ "$out" == *"skipped"* && "$out" == *"min-age 24h"* ]]'
+    check "per-package min_age=24h kept v2.0.0" '[ "$("$BIN_DIR/cooldown")" = "cooldown 2.0.0" ]'
+
+    check "update --force bypasses per-package min_age" \
+        '"$REAP" update -y --force cooldown >/dev/null 2>&1'
+    check "update --force installed v3.0.0" '[ "$("$BIN_DIR/cooldown")" = "cooldown 3.0.0" ]'
+
+    check "reap set --clear-min-age removes per-package override" \
+        '"$REAP" set -y cooldown --clear-min-age >/dev/null 2>&1'
+    check_not "cleared min_age absent from state" 'grep -q "\"min_age\":" "$STATE_FILE"'
+    write_cooldown_release "4.0.0" 2
+    out="$(REAP_MIN_AGE=72h "$REAP" update -y cooldown 2>&1 || true)"
+    check "cleared package inherits REAP_MIN_AGE=72h" '[[ "$out" == *"skipped"* && "$out" == *"min-age 72h"* ]]'
+    check "reap config alias sets min_age=0" \
+        '"$REAP" config -y cooldown --min-age 0 >/dev/null 2>&1'
+    check "per-package min_age=0 overrides REAP_MIN_AGE=72h" \
+        'REAP_MIN_AGE=72h "$REAP" update -y cooldown >/dev/null 2>&1'
+    check "config min_age=0 installed v4.0.0" '[ "$("$BIN_DIR/cooldown")" = "cooldown 4.0.0" ]'
+    check "reap set --min-age none clears override" \
+        '"$REAP" set -y cooldown --min-age none >/dev/null 2>&1 && ! grep -q "\"min_age\":" "$STATE_FILE"'
+    "$REAP" uninstall -y cooldown >/dev/null 2>&1 || true
+
+    log "guardrails prevent test-environment leaks into the real user state db"
+    REAL_HOME="$(python3 -c 'import os, pwd; print(pwd.getpwuid(os.geteuid()).pw_dir)')"
+    if HOME="$TEST_DIR/leak-home" \
+       XDG_STATE_HOME="$TEST_DIR/leak-home/.local/state" \
+       XDG_DATA_HOME="$REAL_HOME/.local/share" \
+       "$REAP" -n install "$TOOL_URL" >"$TEST_DIR/guard.out" 2>"$TEST_DIR/guard.err"; then
+        fail "mismatched XDG_DATA_HOME in passwd home must be refused"
+    else
+        pass "mismatched XDG_DATA_HOME in passwd home is refused"
+    fi
+    check "data dir mismatch error mentions XDG_DATA_HOME" 'grep -q "XDG_DATA_HOME" "$TEST_DIR/guard.err"'
+
+    if HOME="$TEST_DIR/leak-home" \
+       XDG_STATE_HOME="$REAL_HOME/.local/state" \
+       XDG_DATA_HOME="$TEST_DIR/leak-home/.local/share" \
+       "$REAP" -n install "$TOOL_URL" >"$TEST_DIR/guard.out" 2>"$TEST_DIR/guard.err"; then
+        fail "mismatched XDG_STATE_HOME in passwd home must be refused"
+    else
+        pass "mismatched XDG_STATE_HOME in passwd home is refused"
+    fi
+    check "state dir mismatch error mentions XDG_STATE_HOME" 'grep -q "XDG_STATE_HOME" "$TEST_DIR/guard.err"'
+
+    check "explicit --state-dir and --data-dir override inherited XDG dirs" \
+        'HOME="$TEST_DIR/leak-home" XDG_STATE_HOME="$REAL_HOME/.local/state" XDG_DATA_HOME="$REAL_HOME/.local/share" \
+         "$REAP" --state-dir "$TEST_DIR/explicit-state" --data-dir "$TEST_DIR/explicit-data" \
+         install -y "$TOOL_URL" >/dev/null 2>&1 && [ -f "$TEST_DIR/explicit-state/state.json" ]'
+
+    if HOME="$REAL_HOME" \
+       XDG_STATE_HOME="$REAL_HOME/.local/state" \
+       XDG_DATA_HOME="$REAL_HOME/.local/share" \
+       "$REAP" -n install "http://127.0.0.1:${PORT}/assets/dtool.tar.gz" >"$TEST_DIR/guard.out" 2>"$TEST_DIR/guard.err"; then
+        fail "loopback 127.0.0.1 url in default state db must be refused"
+    else
+        pass "loopback 127.0.0.1 url in default state db is refused"
+    fi
+    check "loopback error mentions --allow-loopback" 'grep -q "allow-loopback" "$TEST_DIR/guard.err"'
+
+    if HOME="$REAL_HOME" \
+       XDG_STATE_HOME="$REAL_HOME/.local/state" \
+       XDG_DATA_HOME="$REAL_HOME/.local/share" \
+       "$REAP" -n install "http://localhost:${PORT}/assets/dtool.tar.gz" >/dev/null 2>&1; then
+        fail "localhost url in default state db must be refused"
+    else
+        pass "localhost url in default state db is refused"
+    fi
+
+    if HOME="$REAL_HOME" \
+       XDG_STATE_HOME="$REAL_HOME/.local/state" \
+       XDG_DATA_HOME="$REAL_HOME/.local/share" \
+       "$REAP" -n install "http://[::1]:${PORT}/assets/dtool.tar.gz" >/dev/null 2>&1; then
+        fail "ipv6 ::1 url in default state db must be refused"
+    else
+        pass "ipv6 ::1 url in default state db is refused"
+    fi
+
+    check "--allow-loopback permits loopback dry-run in default state db" \
+        'HOME="$REAL_HOME" XDG_STATE_HOME="$REAL_HOME/.local/state" XDG_DATA_HOME="$REAL_HOME/.local/share" \
+         "$REAP" --allow-loopback -n install "http://127.0.0.1:${PORT}/assets/dtool.tar.gz" >/dev/null 2>&1'
+
+    if HOME="$REAL_HOME" \
+       XDG_STATE_HOME="$REAL_HOME/.local/state" \
+       XDG_DATA_HOME="$REAL_HOME/.local/share" \
+       "$REAP" -n install -d "$TEST_DIR/tmpdest/tool" "$TOOL_URL" >/dev/null 2>&1; then
+        fail "temp dest in default state db must be refused"
+    else
+        pass "temp dest in default state db is refused"
+    fi
 
     echo
     log "results: $PASS passed, $FAIL failed"

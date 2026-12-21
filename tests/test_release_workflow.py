@@ -4,6 +4,7 @@
 import os
 import pathlib
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,11 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
+RELEASE_NOTES = ROOT / ".github/release-notes.md"
 BUMP_SCRIPT = ROOT / "scripts/bump.py"
+MAKEFILE = ROOT / "Makefile"
+HERO_PNG = ROOT / "docs/media/hero.png"
+HERO_TAPE = ROOT / "docs/media/hero.tape"
 SHA_USES = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
 FULL_SHA = re.compile(r"^[^@]+@[0-9a-f]{40}$")
 BAD_TAG_GLOB = re.compile(r"v\[0-9\]\+")
@@ -73,6 +78,19 @@ class ReleaseWorkflowTest(unittest.TestCase):
             "check job must verify manifest version == tag",
         )
         self.assertIn("Cargo.toml", self.text)
+
+    def test_release_notes_template_and_wiring(self):
+        self.assertTrue(RELEASE_NOTES.is_file(), "missing .github/release-notes.md")
+        notes = RELEASE_NOTES.read_text(encoding="utf-8")
+        self.assertTrue(notes.isascii(), "release notes must be ASCII only")
+        self.assertIn("## install", notes)
+        self.assertIn("## quick start", notes)
+        self.assertIn("SHA256SUMS", notes)
+        self.assertIn("reap", notes)
+        publish_section = self.text.split("\n  publish:", 1)[1]
+        self.assertIn("actions/checkout@", publish_section)
+        self.assertIn(".github/release-notes.md", publish_section)
+        self.assertIn("--generate-notes", publish_section)
 
 
 class BumpScriptTest(unittest.TestCase):
@@ -152,6 +170,31 @@ class BumpScriptTest(unittest.TestCase):
             lock = (root / "Cargo.lock").read_text(encoding="utf-8")
             self.assertIn('name = "demo"\nversion = "0.5.0"', lock)
             self.assertIn('name = "uncached-dep"\nversion = "1.2.3"', lock)
+
+
+class MediaCaptureTest(unittest.TestCase):
+    def test_hero_media_exists_and_meets_budget(self):
+        self.assertTrue(HERO_PNG.is_file(), "missing docs/media/hero.png (run make media)")
+        data = HERO_PNG.read_bytes()
+        self.assertGreater(len(data), 0)
+        self.assertLessEqual(
+            len(data),
+            500 * 1024,
+            f"hero.png exceeds 500 KB budget ({len(data)} bytes)",
+        )
+        # validate PNG magic and 1280x800 (16:10) dimensions from IHDR.
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n", "hero.png is not a valid PNG")
+        width, height = struct.unpack(">II", data[16:24])
+        self.assertEqual((width, height), (1280, 800))
+
+    def test_hero_tape_and_makefile_target(self):
+        self.assertTrue(HERO_TAPE.is_file(), "missing docs/media/hero.tape")
+        tape = HERO_TAPE.read_text(encoding="utf-8")
+        self.assertTrue(tape.isascii(), "hero.tape must be ASCII only")
+        self.assertIn("#09090b", tape)
+        self.assertIn("#ececee", tape)
+        mk = MAKEFILE.read_text(encoding="utf-8")
+        self.assertRegex(mk, r"(?m)^media:\s*build\b")
 
 
 if __name__ == "__main__":

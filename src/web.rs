@@ -148,6 +148,7 @@ pub fn parse_releases(page_url: &str, html: &str) -> Vec<Release> {
         .map(|(tag, _, items)| Release {
             tag,
             assets: build_assets(items),
+            published_at: None,
         })
         .collect()
 }

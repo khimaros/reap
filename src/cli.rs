@@ -18,6 +18,18 @@ pub struct Cli {
     /// personal api token (overrides GITHUB_TOKEN/GITLAB_TOKEN/GITEA_TOKEN)
     #[arg(long, global = true)]
     pub token: Option<String>,
+    /// skip updates to releases newer than this duration (e.g. 72h, 3d; 0 disables; overrides REAP_MIN_AGE)
+    #[arg(long = "min-age", value_name = "DURATION", global = true)]
+    pub min_age: Option<String>,
+    /// override state directory holding state.json (overrides REAP_STATE_DIR and XDG_STATE_HOME)
+    #[arg(long = "state-dir", value_name = "DIR", global = true)]
+    pub state_dir: Option<PathBuf>,
+    /// override data directory holding bundles, launchers, and icons (overrides REAP_DATA_DIR and XDG_DATA_HOME)
+    #[arg(long = "data-dir", value_name = "DIR", global = true)]
+    pub data_dir: Option<PathBuf>,
+    /// allow recording loopback URLs (127.0.0.1, ::1, localhost) in the default state db
+    #[arg(long = "allow-loopback", global = true)]
+    pub allow_loopback: bool,
     #[command(subcommand)]
     pub cmd: Cmd,
 }
@@ -36,12 +48,24 @@ pub enum Cmd {
     Install(InstallArgs),
     /// update installed packages, reusing their original install parameters
     Update {
+        /// bypass minimum release age cooldown (overrides --min-age and REAP_MIN_AGE)
+        #[arg(long)]
+        force: bool,
         /// package names to update (default: all installed packages)
         names: Vec<String>,
     },
-    /// list packages installed by reap
+    /// list packages installed by reap (enabled packages by default)
     #[command(visible_alias = "installed")]
     List {
+        /// show all packages, including disabled ones
+        #[arg(short = 'a', long, conflicts_with_all = ["disabled", "enabled"])]
+        all: bool,
+        /// only show disabled packages
+        #[arg(long, conflicts_with = "enabled")]
+        disabled: bool,
+        /// only show enabled packages (default)
+        #[arg(long)]
+        enabled: bool,
         /// only show packages whose install path is under this directory
         prefix: Option<PathBuf>,
     },
@@ -66,6 +90,15 @@ pub enum Cmd {
     #[command(visible_alias = "unhold")]
     Enable {
         /// package names to enable
+        names: Vec<String>,
+    },
+    /// configure per-package settings (e.g. --min-age 0 or --clear-min-age)
+    #[command(visible_alias = "config")]
+    Set {
+        /// clear per-package min-age override so updates inherit the global cooldown
+        #[arg(long = "clear-min-age")]
+        clear_min_age: bool,
+        /// package names to configure
         names: Vec<String>,
     },
     /// remove an installed package and its launcher

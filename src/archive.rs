@@ -81,9 +81,14 @@ pub struct Installed {
     pub bundle_dir: Option<PathBuf>,
 }
 
+pub fn is_tarball(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    TARBALL_SUFFIXES.iter().any(|s| n.ends_with(s))
+}
+
 pub fn is_archive(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.ends_with(".zip") || TARBALL_SUFFIXES.iter().any(|s| n.ends_with(s))
+    n.ends_with(".zip") || is_tarball(&n)
 }
 
 // strip a trailing archive suffix (e.g. ".tar.gz" or ".zip") so direct urls

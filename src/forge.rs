@@ -49,6 +49,7 @@ pub struct Asset {
 pub struct Release {
     pub tag: String,
     pub assets: Vec<Asset>,
+    pub published_at: Option<u64>,
 }
 
 // add a default scheme so a bare "github.com/owner/repo" works and is stored
@@ -342,6 +343,7 @@ fn print_progress(label: &str, done: u64, total: Option<u64>) {
 pub struct DirectMeta {
     pub filename: Option<String>,
     pub version: Option<String>,
+    pub published_at: Option<u64>,
 }
 
 pub enum Probed {
@@ -446,7 +448,14 @@ fn meta_from_response(resp: &ureq::Response) -> DirectMeta {
         .or_else(|| resp.header("ETag").map(str::to_string))
         .or_else(|| resp.header("Last-Modified").map(str::to_string))
         .or_else(|| filename.clone());
-    DirectMeta { filename, version }
+    let published_at = resp
+        .header("Last-Modified")
+        .and_then(crate::util::parse_http_date);
+    DirectMeta {
+        filename,
+        version,
+        published_at,
+    }
 }
 
 // extract a dotted numeric version (e.g. "4.8.0") from a release filename such as
@@ -496,6 +505,15 @@ fn gitea_base(host: &str) -> String {
 
 fn gitlab_base(host: &str) -> String {
     std::env::var("REAP_GITLAB_API_BASE").unwrap_or_else(|_| format!("https://{host}/api/v4"))
+}
+
+pub fn api_base_for(repo: &Repo) -> Option<String> {
+    match repo.forge {
+        Forge::GitHub => Some(github_base()),
+        Forge::Gitea => Some(gitea_base(&repo.host)),
+        Forge::GitLab => Some(gitlab_base(&repo.host)),
+        Forge::Web => None,
+    }
 }
 
 // a forge api refused us as a client (rate limited or a bad token) rather than
@@ -577,6 +595,10 @@ fn get_json<T: serde::de::DeserializeOwned>(url: &str, token: Option<&str>) -> R
 struct GiteaRelease {
     tag_name: String,
     #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
     assets: Vec<GiteaAsset>,
 }
 
@@ -589,8 +611,14 @@ struct GiteaAsset {
 }
 
 fn gitea_to_release(r: GiteaRelease) -> Release {
+    let published_at = r
+        .published_at
+        .as_deref()
+        .or(r.created_at.as_deref())
+        .and_then(crate::util::parse_rfc3339);
     Release {
         tag: r.tag_name,
+        published_at,
         assets: r
             .assets
             .into_iter()
@@ -642,6 +670,10 @@ fn gitea_like_list(
 struct GitlabRelease {
     tag_name: String,
     #[serde(default)]
+    released_at: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
     assets: GitlabAssets,
 }
 
@@ -660,8 +692,14 @@ struct GitlabLink {
 }
 
 fn gitlab_to_release(r: GitlabRelease) -> Release {
+    let published_at = r
+        .released_at
+        .as_deref()
+        .or(r.created_at.as_deref())
+        .and_then(crate::util::parse_rfc3339);
     Release {
         tag: r.tag_name,
+        published_at,
         assets: r
             .assets
             .links

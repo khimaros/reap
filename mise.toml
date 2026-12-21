@@ -1,4 +1,4 @@
-# deterministic rust toolchain for builds. the release workflow consumes this
-# via jdx/mise-action so ci and local builds use the same compiler.
+# deterministic toolchains for local and ci builds.
 [tools]
-rust = "1.95.0"
+rust = "1.100.1"
+python = "3.15.3"

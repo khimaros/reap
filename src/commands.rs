@@ -11,28 +11,79 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+// default minimum release age override for `reap update` (e.g. "72h", "3d").
+const ENV_MIN_AGE: &str = "REAP_MIN_AGE";
+
 struct Flags {
     yes: bool,
     dry_run: bool,
 }
 
 pub fn run(cli: Cli) -> Result<()> {
+    config::init(config::Overrides {
+        state_dir: cli.state_dir,
+        data_dir: cli.data_dir,
+        allow_loopback: cli.allow_loopback,
+    });
     let flags = Flags {
         yes: cli.yes,
         dry_run: cli.dry_run,
     };
     let token = cli.token.as_deref();
+    let min_age = cli.min_age.as_deref();
     match cli.cmd {
         Cmd::Query { url, forge } => query(&url, forge, token),
-        Cmd::Install(args) => install(args, &flags, token),
-        Cmd::Update { names } => update(names, &flags, token),
-        Cmd::List { prefix } => list(prefix),
+        Cmd::Install(args) => install(args, &flags, token, min_age),
+        Cmd::Update { force, names } => {
+            let cooldown = resolve_min_age(min_age, force)?;
+            update(names, &flags, token, cooldown, force)
+        }
+        Cmd::List {
+            all,
+            disabled,
+            enabled: _,
+            prefix,
+        } => {
+            let filter = if all {
+                ListFilter::All
+            } else if disabled {
+                ListFilter::Disabled
+            } else {
+                ListFilter::Enabled
+            };
+            list(prefix, filter)
+        }
         Cmd::Info { names } => info(names),
         Cmd::Reintegrate { names } => reintegrate(names, &flags),
         Cmd::Disable { names } => set_disabled(names, true, &flags),
         Cmd::Enable { names } => set_disabled(names, false, &flags),
+        Cmd::Set {
+            clear_min_age,
+            names,
+        } => set_pkg(names, min_age, clear_min_age, &flags),
         Cmd::Uninstall { names } => uninstall(names, &flags),
     }
+}
+
+fn normalize_min_age(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    util::parse_duration(trimmed)?;
+    Ok(trimmed.to_string())
+}
+
+fn resolve_min_age(explicit: Option<&str>, force: bool) -> Result<u64> {
+    if force {
+        return Ok(0);
+    }
+    if let Some(raw) = explicit {
+        return util::parse_duration(raw);
+    }
+    if let Ok(raw) = std::env::var(ENV_MIN_AGE)
+        && !raw.trim().is_empty()
+    {
+        return util::parse_duration(&raw).with_context(|| format!("invalid {ENV_MIN_AGE} value"));
+    }
+    Ok(0)
 }
 
 // a plain repo url lists releases (marking the latest, which install would use);
@@ -143,8 +194,15 @@ fn query_assets(repo: &Repo, rel: &Release) {
     }
 }
 
-fn install(mut args: InstallArgs, flags: &Flags, token: Option<&str>) -> Result<()> {
+fn install(
+    mut args: InstallArgs,
+    flags: &Flags,
+    token: Option<&str>,
+    min_age: Option<&str>,
+) -> Result<()> {
+    let min_age = min_age.map(normalize_min_age).transpose()?;
     args.url = forge::normalize_url(&args.url);
+    config::guard_write(None, &[&args.url])?;
     if args.forge.is_none() && forge::is_direct_url(&args.url) {
         return match forge::probe_url(&args.url) {
             Ok(Probed::Web { final_url, html }) => {
@@ -152,18 +210,24 @@ fn install(mut args: InstallArgs, flags: &Flags, token: Option<&str>) -> Result<
                 let releases = web::releases_from_page(&final_url, &html)?;
                 let repo = forge::parse_repo(&args.url, Some(Forge::Web))?;
                 let rel = pick_release(releases, args.tag.as_deref())?;
-                install_release(args, flags, repo, rel, page_icon)
+                install_release(args, flags, repo, rel, page_icon, min_age)
             }
-            Ok(Probed::Direct(meta)) => install_direct(args, flags, meta),
-            Err(_) => install_direct(args, flags, DirectMeta::default()),
+            Ok(Probed::Direct(meta)) => install_direct(args, flags, meta, min_age),
+            Err(_) => install_direct(args, flags, DirectMeta::default(), min_age),
         };
     }
     let repo = forge::parse_repo(&args.url, args.forge)?;
+    let api_base = forge::api_base_for(&repo);
+    let mut check_urls: Vec<&str> = vec![&repo.url];
+    if let Some(b) = api_base.as_deref() {
+        check_urls.push(b);
+    }
+    config::guard_write(None, &check_urls)?;
     let page_icon = (repo.forge == Forge::Web)
         .then(|| web::fetch_page_icon(&repo.url))
         .flatten();
     let rel = resolve_release(&repo, args.tag.as_deref(), token)?;
-    install_release(args, flags, repo, rel, page_icon)
+    install_release(args, flags, repo, rel, page_icon, min_age)
 }
 
 fn install_release(
@@ -172,6 +236,7 @@ fn install_release(
     repo: Repo,
     rel: Release,
     page_icon: Option<String>,
+    min_age: Option<String>,
 ) -> Result<()> {
     let mut asset = select_asset(&rel.assets, args.r#match.as_deref())?.clone();
     if asset.size == 0
@@ -186,6 +251,12 @@ fn install_release(
     };
     let pkg = derive_pkg_name(&args, &fallback);
     let dest = resolve_dest(args.dest.clone(), &pkg, &asset.name, args.bin.as_deref())?;
+    let api_base = forge::api_base_for(&repo);
+    let mut check_urls: Vec<&str> = vec![&repo.url, &asset.url];
+    if let Some(b) = api_base.as_deref() {
+        check_urls.push(b);
+    }
+    config::guard_write(Some(&dest), &check_urls)?;
     let pkg = unique_key(&pkg, &dest)?;
     let want_desktop = decide_desktop(args.desktop, args.no_desktop, &asset.name, &dest);
 
@@ -199,6 +270,7 @@ fn install_release(
         args.no_desktop,
         args.bin.as_deref(),
         args.bundle,
+        min_age.as_deref(),
     );
     if !proceed(flags, "proceed with install?")? {
         return Ok(());
@@ -217,6 +289,7 @@ fn install_release(
         tag_match: args.tag,
         bin: args.bin,
         bundle: args.bundle,
+        min_age,
     })?;
     println!("installed {pkg} {installed_tag}");
     Ok(())
@@ -259,6 +332,7 @@ fn print_plan(
     no_desktop: bool,
     bin: Option<&str>,
     bundle: bool,
+    min_age: Option<&str>,
 ) {
     println!("install {pkg}:");
     println!("  source : {}", repo.url);
@@ -294,6 +368,9 @@ fn print_plan(
         "no"
     };
     println!("  desktop: {desktop_plan}");
+    if let Some(m) = min_age {
+        println!("  min-age: {m}");
+    }
 }
 
 // the inputs needed to install or reinstall one package, shared by the install
@@ -312,6 +389,7 @@ struct Plan<'a> {
     tag_match: Option<String>,
     bin: Option<String>,
     bundle: bool,
+    min_age: Option<String>,
 }
 
 // fetch the asset (extracting archives into a single binary or bundle), mark
@@ -351,6 +429,12 @@ fn perform_install(p: Plan) -> Result<String> {
         None
     };
     cleanup_stale_bundle(prev_bundle.as_deref(), bundle_dir.as_deref());
+    warn_appimage_abi(
+        p.dest,
+        p.pkg,
+        &p.asset.name,
+        Some((&p.rel.assets, &p.repo.url)),
+    );
     let (desktop_file, icon_file) = finalize(
         p.dest,
         p.pkg,
@@ -380,6 +464,7 @@ fn perform_install(p: Plan) -> Result<String> {
             desktop_file,
             icon_file,
             disabled: false,
+            min_age: p.min_age,
             installed_at: util::unix_now(),
         },
     )?;
@@ -451,7 +536,12 @@ fn unique_key(desired: &str, dest: &Path) -> Result<String> {
 // install straight from a download url (no forge release). the body is fetched
 // once; the resolved filename decides whether to extract an archive, and the
 // version token lets `update` detect changes.
-fn install_direct(args: InstallArgs, flags: &Flags, probe: DirectMeta) -> Result<()> {
+fn install_direct(
+    args: InstallArgs,
+    flags: &Flags,
+    probe: DirectMeta,
+    min_age: Option<String>,
+) -> Result<()> {
     let url = args.url.clone();
     let filename = probe
         .filename
@@ -459,6 +549,7 @@ fn install_direct(args: InstallArgs, flags: &Flags, probe: DirectMeta) -> Result
         .unwrap_or_else(|| direct_basename(&url));
     let pkg = direct_pkg_name(&args, &filename);
     let dest = resolve_dest(args.dest.clone(), &pkg, &filename, args.bin.as_deref())?;
+    config::guard_write(Some(&dest), &[&url])?;
     let pkg = unique_key(&pkg, &dest)?;
     let want_desktop = decide_desktop(args.desktop, args.no_desktop, &filename, &dest);
 
@@ -489,6 +580,9 @@ fn install_direct(args: InstallArgs, flags: &Flags, probe: DirectMeta) -> Result
             "no"
         }
     );
+    if let Some(m) = &min_age {
+        println!("  min-age: {m}");
+    }
     if !proceed(flags, "proceed with install?")? {
         return Ok(());
     }
@@ -500,6 +594,7 @@ fn install_direct(args: InstallArgs, flags: &Flags, probe: DirectMeta) -> Result
         args.bundle,
         want_desktop,
         args.no_desktop,
+        min_age,
     )?;
     println!("installed {pkg} {version}");
     Ok(())
@@ -507,6 +602,7 @@ fn install_direct(args: InstallArgs, flags: &Flags, probe: DirectMeta) -> Result
 
 // download the url to dest (extracting an archive to its binary or bundle),
 // integrate a launcher, and record the package. returns the version token.
+#[allow(clippy::too_many_arguments)]
 fn fetch_direct(
     url: &str,
     dest: &Path,
@@ -515,6 +611,7 @@ fn fetch_direct(
     bundle: bool,
     want_desktop: bool,
     no_desktop: bool,
+    min_age: Option<String>,
 ) -> Result<String> {
     let prev_bundle = state::load()
         .ok()
@@ -526,6 +623,7 @@ fn fetch_direct(
     let _ = fs::remove_dir_all(&work);
     let (filename, version, bundle_dir) = placed?;
     cleanup_stale_bundle(prev_bundle.as_deref(), bundle_dir.as_deref());
+    warn_appimage_abi(dest, pkg, &filename, None);
 
     let (desktop_file, icon_file) = finalize(
         dest,
@@ -556,6 +654,7 @@ fn fetch_direct(
             desktop_file,
             icon_file,
             disabled: false,
+            min_age,
             installed_at: util::unix_now(),
         },
     )?;
@@ -701,6 +800,7 @@ struct UpdatePlan {
     tag_match: Option<String>,
     bin: Option<String>,
     bundle: bool,
+    min_age: Option<String>,
 }
 
 struct DirectUpdate {
@@ -710,6 +810,7 @@ struct DirectUpdate {
     desktop: bool,
     bin: Option<String>,
     bundle: bool,
+    min_age: Option<String>,
 }
 
 enum Update {
@@ -721,7 +822,14 @@ enum Update {
 // block updates to the rest, so each package is planned and applied on its own
 // and failures are reported together at the end. a forge refusing the client
 // (rate limit, bad token) would fail every package alike, so it aborts.
-fn update(names: Vec<String>, flags: &Flags, token: Option<&str>) -> Result<()> {
+fn update(
+    names: Vec<String>,
+    flags: &Flags,
+    token: Option<&str>,
+    min_age: u64,
+    force: bool,
+) -> Result<()> {
+    config::guard_write(None, &[])?;
     let state = state::load()?;
     if state.packages.is_empty() {
         println!("no packages installed");
@@ -739,7 +847,7 @@ fn update(names: Vec<String>, flags: &Flags, token: Option<&str>) -> Result<()> 
             .packages
             .get(name)
             .with_context(|| format!("'{name}' is not installed"))
-            .and_then(|pkg| plan_update(name, pkg, token));
+            .and_then(|pkg| plan_update(name, pkg, token, min_age, force));
         match planned {
             Ok(Some(u)) => updates.push((name, u)),
             Ok(None) => {}
@@ -777,15 +885,42 @@ fn report_failure(failed: &mut Vec<String>, name: &str, e: anyhow::Error) -> Res
 }
 
 // decide whether a package needs updating, reporting its status. none means it
-// is already current or disabled.
-fn plan_update(name: &str, pkg: &Package, token: Option<&str>) -> Result<Option<Update>> {
+// is already current, disabled, or within its cooldown window.
+fn plan_update(
+    name: &str,
+    pkg: &Package,
+    token: Option<&str>,
+    global_min_age: u64,
+    force: bool,
+) -> Result<Option<Update>> {
     if pkg.disabled {
         println!("{name}: skipped (disabled)");
         return Ok(None);
     }
+    let min_age = if force {
+        0
+    } else if let Some(raw) = pkg.min_age.as_deref() {
+        util::parse_duration(raw)
+            .with_context(|| format!("invalid stored min_age '{raw}' for '{name}'"))?
+    } else {
+        global_min_age
+    };
     if pkg.direct {
-        if direct_up_to_date(pkg) {
+        let meta = forge::probe_direct(&pkg.url).ok();
+        if meta
+            .as_ref()
+            .and_then(|m| m.version.as_deref())
+            .is_some_and(|v| !v.is_empty() && v == pkg.tag)
+        {
             println!("{name}: up to date");
+            return Ok(None);
+        }
+        if let Some(age) = cooldown_age(meta.and_then(|m| m.published_at), min_age) {
+            println!(
+                "{name}: skipped (published {} ago, min-age {})",
+                util::format_duration(age),
+                util::format_duration(min_age)
+            );
             return Ok(None);
         }
         println!("{name}: update available (direct)");
@@ -796,6 +931,7 @@ fn plan_update(name: &str, pkg: &Package, token: Option<&str>) -> Result<Option<
             desktop: pkg.desktop,
             bin: pkg.binary.clone(),
             bundle: pkg.bundle,
+            min_age: pkg.min_age.clone(),
         })));
     }
     let repo = forge::parse_repo(&pkg.url, pkg.forge)?;
@@ -812,6 +948,14 @@ fn plan_update(name: &str, pkg: &Package, token: Option<&str>) -> Result<Option<
     };
     if effective_tag == pkg.tag {
         println!("{name}: up to date ({})", pkg.tag);
+        return Ok(None);
+    }
+    if let Some(age) = cooldown_age(rel.published_at, min_age) {
+        println!(
+            "{name}: skipped ({effective_tag} published {} ago, min-age {})",
+            util::format_duration(age),
+            util::format_duration(min_age)
+        );
         return Ok(None);
     }
     let fallback_name = if repo.forge == Forge::Web {
@@ -832,7 +976,19 @@ fn plan_update(name: &str, pkg: &Package, token: Option<&str>) -> Result<Option<
         tag_match: pkg.tag_match.clone(),
         bin: pkg.binary.clone(),
         bundle: pkg.bundle,
+        min_age: pkg.min_age.clone(),
     }))))
+}
+
+// returns Some(age_secs) when a release is newer than the configured min_age
+// cooldown window and should be held back; None when mature or unknown.
+fn cooldown_age(published_at: Option<u64>, min_age: u64) -> Option<u64> {
+    if min_age == 0 {
+        return None;
+    }
+    let pub_ts = published_at?;
+    let age = util::unix_now().saturating_sub(pub_ts);
+    (age < min_age).then_some(age)
 }
 
 // install a planned update, returning the version now installed.
@@ -856,6 +1012,7 @@ fn apply_update(u: Update) -> Result<String> {
                 tag_match: p.tag_match,
                 bin: p.bin,
                 bundle: p.bundle,
+                min_age: p.min_age,
             })
         }
         Update::Direct(d) => fetch_direct(
@@ -866,16 +1023,8 @@ fn apply_update(u: Update) -> Result<String> {
             d.bundle,
             d.desktop,
             !d.desktop,
+            d.min_age,
         ),
-    }
-}
-
-// a direct package is current only when we can read a version token and it
-// matches the stored one; an unreadable token forces a refresh.
-fn direct_up_to_date(pkg: &Package) -> bool {
-    match forge::probe_direct(&pkg.url).ok().and_then(|m| m.version) {
-        Some(v) if !v.is_empty() => v == pkg.tag,
-        _ => false,
     }
 }
 
@@ -886,7 +1035,14 @@ fn under_prefix(dest: &str, prefix: &Path) -> bool {
     Path::new(dest).starts_with(prefix)
 }
 
-fn list(prefix: Option<PathBuf>) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListFilter {
+    Enabled,
+    Disabled,
+    All,
+}
+
+fn list(prefix: Option<PathBuf>, filter: ListFilter) -> Result<()> {
     let s = state::load()?;
     if s.packages.is_empty() {
         println!("no packages installed");
@@ -896,7 +1052,8 @@ fn list(prefix: Option<PathBuf>) -> Result<()> {
     // dest and url each get their own line so entries do not wrap on an
     // 80-column window; the header carries the install date (info has the full
     // timestamp) to keep that line short even for a long version tag.
-    let mut shown = 0;
+    let mut shown = 0usize;
+    let mut hidden_disabled = 0usize;
     for (name, p) in &s.packages {
         if prefix
             .as_deref()
@@ -904,12 +1061,29 @@ fn list(prefix: Option<PathBuf>) -> Result<()> {
         {
             continue;
         }
+        let matches = match filter {
+            ListFilter::All => true,
+            ListFilter::Enabled => !p.disabled,
+            ListFilter::Disabled => p.disabled,
+        };
+        if !matches {
+            if filter == ListFilter::Enabled && p.disabled {
+                hidden_disabled += 1;
+            }
+            continue;
+        }
         if shown > 0 {
             println!();
         }
-        let status = if p.disabled { " [disabled]" } else { "" };
+        let mut badges = String::new();
+        if p.disabled {
+            badges.push_str(" [disabled]");
+        }
+        if let Some(m) = &p.min_age {
+            badges.push_str(&format!(" [min-age {m}]"));
+        }
         println!(
-            "{name} {}{status} (installed {})",
+            "{name} {}{badges} (installed {})",
             p.tag,
             &util::format_utc(p.installed_at)[..10]
         );
@@ -918,7 +1092,29 @@ fn list(prefix: Option<PathBuf>) -> Result<()> {
         shown += 1;
     }
     if shown == 0 {
-        println!("no packages under {}", prefix.unwrap().display());
+        let kind = match filter {
+            ListFilter::All => "packages",
+            ListFilter::Enabled if hidden_disabled > 0 => "enabled packages",
+            ListFilter::Enabled => "packages",
+            ListFilter::Disabled => "disabled packages",
+        };
+        let suffix = if hidden_disabled > 0 {
+            format!(" ({hidden_disabled} disabled hidden; pass --all to show)")
+        } else {
+            String::new()
+        };
+        match prefix {
+            Some(pre) => println!("no {kind} under {}{suffix}", pre.display()),
+            None => println!("no {kind}{suffix}"),
+        }
+    } else if hidden_disabled > 0 {
+        let noun = if hidden_disabled == 1 {
+            "package"
+        } else {
+            "packages"
+        };
+        println!();
+        println!("({hidden_disabled} disabled {noun} hidden; pass --all to show)");
     }
     Ok(())
 }
@@ -984,10 +1180,68 @@ fn print_package(name: &str, p: &Package) {
         println!("  icon       : {i}");
     }
     println!("  disabled   : {}", p.disabled);
+    println!(
+        "  min-age    : {}",
+        p.min_age.as_deref().unwrap_or("(default)")
+    );
     println!("  installed  : {}", util::format_utc(p.installed_at));
 }
 
+fn set_pkg(
+    names: Vec<String>,
+    min_age: Option<&str>,
+    clear_min_age: bool,
+    flags: &Flags,
+) -> Result<()> {
+    config::guard_write(None, &[])?;
+    if names.is_empty() {
+        bail!("specify at least one package to configure");
+    }
+    if clear_min_age && min_age.is_some() {
+        bail!("cannot combine --min-age and --clear-min-age");
+    }
+    let desired: Option<String> = if clear_min_age {
+        None
+    } else if let Some(raw) = min_age {
+        let t = raw.trim();
+        if matches!(
+            t.to_ascii_lowercase().as_str(),
+            "none" | "default" | "clear" | "-"
+        ) {
+            None
+        } else {
+            Some(normalize_min_age(t)?)
+        }
+    } else {
+        bail!("specify a setting to change (e.g. --min-age 0 or --clear-min-age)");
+    };
+    let label = desired.as_deref().unwrap_or("(default)");
+    let mut s = state::load()?;
+    for name in &names {
+        let Some(pkg) = s.packages.get(name) else {
+            eprintln!("{name}: not installed");
+            continue;
+        };
+        if pkg.min_age == desired {
+            println!("{name}: min-age already {label}");
+            continue;
+        }
+        println!("configure {name}:");
+        println!("  min-age : {label}");
+        if !proceed(flags, &format!("set min-age for {name} to {label}?"))? {
+            continue;
+        }
+        if let Some(pkg) = s.packages.get_mut(name) {
+            pkg.min_age = desired.clone();
+        }
+        state::save(&s)?;
+        println!("updated {name} min-age -> {label}");
+    }
+    Ok(())
+}
+
 fn set_disabled(names: Vec<String>, disabled: bool, flags: &Flags) -> Result<()> {
+    config::guard_write(None, &[])?;
     let verb = if disabled { "disable" } else { "enable" };
     let past = if disabled { "disabled" } else { "enabled" };
     if names.is_empty() {
@@ -1018,6 +1272,7 @@ fn set_disabled(names: Vec<String>, disabled: bool, flags: &Flags) -> Result<()>
 }
 
 fn uninstall(names: Vec<String>, flags: &Flags) -> Result<()> {
+    config::guard_write(None, &[])?;
     if names.is_empty() {
         bail!("specify at least one package to uninstall");
     }
@@ -1057,6 +1312,7 @@ fn uninstall(names: Vec<String>, flags: &Flags) -> Result<()> {
 // pick up launcher/icon improvements. with no names, every appimage package is
 // refreshed; named packages are attempted regardless.
 fn reintegrate(names: Vec<String>, flags: &Flags) -> Result<()> {
+    config::guard_write(None, &[])?;
     let mut s = state::load()?;
     if s.packages.is_empty() {
         println!("no packages installed");
@@ -1142,7 +1398,7 @@ fn select_asset<'a>(assets: &'a [Asset], pat: Option<&str>) -> Result<&'a Asset>
             ),
         }
     }
-    let narrowed = narrow_candidates(candidates);
+    let narrowed = narrow_candidates(candidates, pat.is_none());
     match narrowed.len() {
         1 => Ok(narrowed[0]),
         _ => bail!(
@@ -1158,9 +1414,10 @@ fn select_asset<'a>(assets: &'a [Asset], pat: Option<&str>) -> Result<&'a Asset>
 }
 
 // keep the largest set that is still unambiguous: drop foreign-arch builds, then
-// prefer ones explicitly tagged with the host arch. each step is skipped if it
-// would empty the set, so an arch-less asset (e.g. Foo-1.2.3.AppImage) survives.
-fn narrow_candidates(candidates: Vec<&Asset>) -> Vec<&Asset> {
+// prefer ones explicitly tagged with the host arch. when auto-selecting (no -a),
+// prefer native linux .tar.* bundles over .AppImage (excluding .AppImage.tar.*
+// and macOS .app.tar.*), and bare .AppImage over wrapped .AppImage.tar.*.
+fn narrow_candidates(candidates: Vec<&Asset>, auto: bool) -> Vec<&Asset> {
     if candidates.len() == 1 {
         return candidates;
     }
@@ -1177,15 +1434,135 @@ fn narrow_candidates(candidates: Vec<&Asset>) -> Vec<&Asset> {
     if pool.len() == 1 {
         return pool;
     }
+    let has_arch_tarball = pool
+        .iter()
+        .any(|a| is_native_tarball(&a.name) && has_host_arch(&a.name));
+    let keep_linux_tarball = auto
+        && std::env::consts::OS == "linux"
+        && std::env::consts::ARCH == "x86_64"
+        && !has_arch_tarball;
     let by_arch: Vec<&Asset> = pool
         .iter()
         .copied()
         .filter(|a| {
-            let n = a.name.to_ascii_lowercase();
-            arch_tokens().iter().any(|t| contains_token(&n, t))
+            has_host_arch(&a.name) || (keep_linux_tarball && is_linux_native_tarball(&a.name))
         })
         .collect();
-    if by_arch.is_empty() { pool } else { by_arch }
+    let pool = if by_arch.is_empty() { pool } else { by_arch };
+    if !auto || pool.len() == 1 {
+        return pool;
+    }
+    let has_appimage = pool.iter().any(|a| is_appimage(&a.name));
+    if has_appimage {
+        let tarballs: Vec<&Asset> = pool
+            .iter()
+            .copied()
+            .filter(|a| is_native_tarball(&a.name))
+            .collect();
+        if !tarballs.is_empty() {
+            return tarballs;
+        }
+        let bare_ai: Vec<&Asset> = pool
+            .iter()
+            .copied()
+            .filter(|a| a.name.to_ascii_lowercase().ends_with(".appimage"))
+            .collect();
+        if !bare_ai.is_empty() && bare_ai.len() < pool.len() {
+            return bare_ai;
+        }
+    }
+    pool
+}
+
+fn has_host_arch(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    arch_tokens().iter().any(|t| contains_token(&n, t))
+}
+
+fn is_linux_native_tarball(name: &str) -> bool {
+    is_native_tarball(name) && contains_token(&name.to_ascii_lowercase(), "linux")
+}
+
+// native linux tarball bundle (never an appimage wrapped in .tar.* or a macOS
+// .app.tar.* updater bundle).
+fn is_native_tarball(name: &str) -> bool {
+    archive::is_tarball(name) && !is_appimage(name) && !is_macos_app_archive(name)
+}
+
+fn is_macos_app_archive(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains(".app.tar.") || n.ends_with(".app.tgz")
+}
+
+// passively inspect an installed appimage for partial-bundling abi hazards and
+// print a concise stderr warning (plus a switch hint when a native tarball is
+// available in the same release).
+fn warn_appimage_abi(
+    dest: &Path,
+    pkg: &str,
+    asset_name: &str,
+    release_ctx: Option<(&[Asset], &str)>,
+) {
+    let dest_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !is_appimage(asset_name) && !is_appimage(dest_name) {
+        return;
+    }
+    let warnings = desktop::check_appimage_abi(dest);
+    if warnings.is_empty() {
+        return;
+    }
+    for w in &warnings {
+        eprintln!("warning: {pkg}: appimage {w}");
+    }
+    if let Some((assets, url)) = release_ctx
+        && let Some(tar) = matching_native_tarball(assets)
+    {
+        let glob = tarball_hint_glob(&tar.name);
+        eprintln!(
+            "hint: native tarball '{}' is available; switch with:\n  reap install -a '{}' {}",
+            tar.name, glob, url
+        );
+    }
+}
+
+fn matching_native_tarball(assets: &[Asset]) -> Option<&Asset> {
+    let x86_64_linux = std::env::consts::OS == "linux" && std::env::consts::ARCH == "x86_64";
+    let candidates: Vec<&Asset> = assets
+        .iter()
+        .filter(|a| {
+            is_selectable(&a.name)
+                && is_native_tarball(&a.name)
+                && (has_host_arch(&a.name) || (x86_64_linux && is_linux_native_tarball(&a.name)))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let narrowed = narrow_candidates(candidates, false);
+    narrowed.first().copied()
+}
+
+// turn a concrete versioned asset name into a reusable -a glob (e.g.
+// "abiapp-1.2.3-x86_64-linux.tar.gz" -> "abiapp-*-x86_64-linux.tar.gz",
+// "Kelivo_linux_1.3.10+95-NoImpeller.tar.gz" -> "Kelivo_linux_*-NoImpeller.tar.gz").
+fn tarball_hint_glob(name: &str) -> String {
+    if let Some(ver) = forge::version_from_filename(name)
+        && let Some(pos) = name.find(&ver)
+    {
+        let mut end = pos + ver.len();
+        let rest = &name[end..];
+        if let Some(after_plus) = rest.strip_prefix('+') {
+            let digits = after_plus
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if digits > 0 {
+                end += 1 + digits;
+            }
+        }
+        return format!("{}*{}", &name[..pos], &name[end..]);
+    }
+    name.to_string()
 }
 
 // whether an asset is plausibly a single-binary install for the current host.
@@ -1242,7 +1619,9 @@ fn is_package_format(n: &str) -> bool {
 // reject assets built for an operating system other than the host.
 fn is_foreign(n: &str) -> bool {
     let (tokens, exts) = foreign_markers();
-    tokens.iter().any(|t| contains_token(n, t)) || exts.iter().any(|e| n.ends_with(e))
+    (std::env::consts::OS != "macos" && is_macos_app_archive(n))
+        || tokens.iter().any(|t| contains_token(n, t))
+        || exts.iter().any(|e| n.ends_with(e))
 }
 
 // reject assets explicitly tagged with a non-host cpu arch (e.g. an arm64 build
@@ -1548,6 +1927,41 @@ mod tests {
                 ],
                 "go1.27.4.linux-amd64.tar.gz",
             ),
+            // flutter/desktop release with both native tarball and appimage -> prefer tarball.
+            (
+                &[
+                    "Kelivo_linux_x86_64.AppImage",
+                    "Kelivo_linux_x86_64-NoImpeller.tar.gz",
+                    "Kelivo_linux_arm64.tar.gz",
+                ],
+                "Kelivo_linux_x86_64-NoImpeller.tar.gz",
+            ),
+            // arch-less linux tarball beats explicit-arch appimage on x86_64,
+            // while an arch-less/os-less source tarball does not.
+            (
+                &[
+                    "App-1.3.10-x86_64.AppImage",
+                    "App_linux_1.3.10.tar.gz",
+                    "App_linux_arm64.tar.gz",
+                ],
+                "App_linux_1.3.10.tar.gz",
+            ),
+            (
+                &["App-1.3.10-x86_64.AppImage", "App-1.3.10.tar.gz"],
+                "App-1.3.10-x86_64.AppImage",
+            ),
+            // tauri release with macOS .app.tar.gz and updater .AppImage.tar.gz -> pick bare .AppImage.
+            (
+                &[
+                    "HelixNotes_1.3.3_x64.app.tar.gz",
+                    "HelixNotes_1.3.3_x64.app.tar.gz.sig",
+                    "HelixNotes_1.3.3_amd64.AppImage",
+                    "HelixNotes_1.3.3_amd64.AppImage.tar.gz",
+                    "HelixNotes_1.3.3_amd64.AppImage.tar.gz.sig",
+                    "HelixNotes_1.3.3_amd64.deb",
+                ],
+                "HelixNotes_1.3.3_amd64.AppImage",
+            ),
             // ziglang.org/download style with source, bootstrap, and freebsd builds.
             (
                 &[
@@ -1572,9 +1986,54 @@ mod tests {
         if std::env::consts::ARCH != "x86_64" {
             return;
         }
-        // two distinct host binaries; reap must refuse rather than guess.
-        let list = assets(&["app-linux-x86_64.tar.gz", "app-linux-x86_64.AppImage"]);
+        // two distinct host tarballs; reap must refuse rather than guess.
+        let list = assets(&[
+            "app-linux-x86_64-gnu.tar.gz",
+            "app-linux-x86_64-musl.tar.gz",
+        ]);
         assert!(select_asset(&list, None).is_err());
+    }
+
+    #[test]
+    fn tarball_hint_glob_replaces_version_with_wildcard() {
+        assert_eq!(
+            tarball_hint_glob("abiapp-1.2.3-x86_64-linux.tar.gz"),
+            "abiapp-*-x86_64-linux.tar.gz"
+        );
+        assert_eq!(
+            tarball_hint_glob("Kelivo_linux_1.3.10+95-NoImpeller.tar.gz"),
+            "Kelivo_linux_*-NoImpeller.tar.gz"
+        );
+        assert_eq!(
+            tarball_hint_glob("Kelivo_linux_x86_64-NoImpeller.tar.gz"),
+            "Kelivo_linux_x86_64-NoImpeller.tar.gz"
+        );
+    }
+
+    #[test]
+    fn kelivo_style_release_narrows_to_linux_tarballs_not_appimages() {
+        if std::env::consts::ARCH != "x86_64" {
+            return;
+        }
+        let list = assets(&[
+            "Kelivo-1.3.10+95-NoImpeller-x86_64.AppImage",
+            "Kelivo-1.3.10+95-x86_64.AppImage",
+            "Kelivo_linux_1.3.10+95-NoImpeller.tar.gz",
+            "Kelivo_linux_1.3.10+95.tar.gz",
+        ]);
+        let err = select_asset(&list, None).unwrap_err().to_string();
+        assert!(
+            err.contains("Kelivo_linux_1.3.10+95-NoImpeller.tar.gz"),
+            "{err}"
+        );
+        assert!(err.contains("Kelivo_linux_1.3.10+95.tar.gz"), "{err}");
+        assert!(!err.contains(".AppImage"), "should drop AppImages: {err}");
+
+        // matching_native_tarball finds the arch-less linux tarball and ignores plain source tarballs.
+        let hint = matching_native_tarball(&list).unwrap();
+        assert!(hint.name.starts_with("Kelivo_linux_"));
+        let source_only = assets(&["Foo-1.0.0-x86_64.AppImage", "Foo-1.0.0.tar.gz"]);
+        assert!(matching_native_tarball(&source_only).is_none());
     }
 
     #[test]

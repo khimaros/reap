@@ -32,12 +32,14 @@ keeps gitlab subgroups joined by '/'. a release url
 `.../releases/latest`) additionally yields a tag.
 
 each forge resolves a release into a normalized
-`Release { tag, assets: [{ name, url, size }] }`, and exposes latest, by-tag, and
-list-all operations:
+`Release { tag, assets: [{ name, url, size }], published_at }`, and exposes
+latest, by-tag, and list-all operations:
 
-- github and gitea share `/repos/{owner}/{name}/releases{,/latest,/tags/<t>}`.
+- github and gitea share `/repos/{owner}/{name}/releases{,/latest,/tags/<t>}`
+  (parsing `published_at`, falling back to `created_at`).
 - gitlab uses `/projects/{id}/releases{,/<t>}` with `assets.links`, where the
-  project id is the percent-encoded `owner/name`.
+  project id is the percent-encoded `owner/name` (parsing `released_at`, falling
+  back to `created_at`).
 
 `query` uses these: a repo url lists releases (marking the latest), a release url
 lists that release's assets (marking the one selection would pick).
@@ -60,11 +62,15 @@ sidecars (`.sha256`, `.asc`, `.txt`, `.md`, `.yml`, `.blockmap`,
 license/readme/changelog, ...), artifacts for another os (tokens like
 `darwin`/`mac`/`windows` or extensions like `.dmg`/`.msi`, relative to
 `std::env::consts::OS`), distro packages (`.deb`/`.rpm`/`.flatpak`/`.snap`/...),
-and builds tagged with a non-host cpu arch are all excluded. an ambiguous result
-is then narrowed by dropping foreign-arch builds and preferring the host arch;
-an asset with no arch token survives (e.g. an arch-less `Foo-1.2.3.AppImage`).
-only a single remaining asset is accepted; anything else is an error listing the
-candidates.
+and builds tagged with a non-host cpu arch (plus macos `.app.tar.*` bundles on
+linux) are all excluded. an ambiguous result is then narrowed by dropping
+foreign-arch builds and preferring the host arch; an asset with no arch token
+survives (e.g. an arch-less `Foo-1.2.3.AppImage`). when auto-selecting without
+`-a`, a matching native linux `.tar.*` bundle (excluding `.AppImage.tar.*` and
+`.app.tar.*`; on `x86_64` linux, also keeping arch-unspecified tarballs tagged
+with `linux` when no explicit-arch tarball exists) is preferred over `.AppImage`,
+and a bare `.AppImage` is preferred over a wrapped `.AppImage.tar.*`. only a single remaining asset is accepted;
+anything else is an error listing the candidates.
 
 token matching is word-boundary aware (`contains_token`), so `mac` matches
 `App-mac.zip` but not `macchanger`, and `arm` does not match `armv7l`. this makes
@@ -98,7 +104,15 @@ latest release, and re-runs the same install path with the stored match,
 destination, and desktop choice. packages marked `disabled: true` (via
 `disable`/`hold` or by editing `state.json`) are skipped without contacting the
 upstream source and reported as `<name>: skipped (disabled)`; `enable`/`unhold`
-clears the flag. only packages whose tag changed are touched.
+clears the flag. when a minimum release age cooldown is configured (via
+`--min-age <duration>`, e.g. `72h` or `3d`, or `REAP_MIN_AGE`, bypassed with
+`--min-age 0` or `update --force`), releases whose `published_at` (or direct
+`Last-Modified`) is newer than the window are skipped without failing the run.
+each package can also store its own `min_age` override (set via
+`install --min-age <duration>` or `set`/`config <name> --min-age <duration>`,
+cleared via `--clear-min-age` or `--min-age none`), which takes precedence over
+the global `--min-age` / `REAP_MIN_AGE` cooldown; `update --force` bypasses both
+global and per-package cooldowns. only packages whose tag changed are touched.
 each package is planned and applied independently: a failure is reported as
 `error: <name>: ...` and skipped, and the command exits nonzero after the rest
 have been processed. the exception is a forge api refusing the client (401, 403,
@@ -137,10 +151,11 @@ lone top-level directory is unwrapped, the tree is swapped atomically into
 entrypoint binary (preferring `bin/<name>` wrappers over root binaries, then
 matching the package or fallback name, or `--bin`). bundles with an embedded
 `.desktop` file or gui app runtime markers (electron `resources/app.asar`,
-`chrome-sandbox`, gecko, qt/gtk) auto-integrate unless `--no-desktop` is given,
-reading metadata and icons from the bundle (including electron `app.asar` or a
-web page's `<link rel="icon">` fallback); `--desktop` synthesizes a launcher
-for any other bundle. `uninstall` removes both the symlink and the bundle
+`chrome-sandbox`, gecko, flutter `data/flutter_assets` / `libflutter_linux_gtk.so`,
+qt/gtk) auto-integrate unless `--no-desktop` is given, reading metadata and icons
+from the bundle (including electron `app.asar`, flutter `data/flutter_assets`
+`<pkg>` / `app_icon`, or a web page's `<link rel="icon">` fallback); `--desktop`
+synthesizes a launcher for any other bundle. `uninstall` removes both the symlink and the bundle
 directory. when a release listing omits asset sizes (e.g. web or gitlab),
 `install` probes `Content-Length` for the selected asset before printing the
 plan, and `query` omits unknown sizes instead of printing `0 B`.
@@ -177,14 +192,24 @@ installed tag, asset name, `direct`, desktop flag, and the launcher/icon paths
 
 ## desktop integration
 
-an appimage is run with `--appimage-extract` inside a throwaway directory. the
-embedded `.desktop` is rewritten so `Exec`/`TryExec` point at the installed
-binary while preserving trailing field codes. the icon is chosen for quality: a
-scalable svg if present, else the highest-resolution png found under
-`usr/share/icons`/`usr/share/pixmaps` (by the `NxN` directory size), falling back
-to the top-level icon and `.DirIcon`. it is copied into
-`~/.local/share/icons/reap/<name>.<ext>` and the launcher's `Icon=` is set to
-that absolute path, which gnome loads and scales directly. this deliberately
+an appimage is inspected passively without executing the downloaded binary:
+`desktop` locates the embedded squashfs v4 payload from the elf section-table
+end offset (falling back to a validated squashfs superblock scan) and shells out
+to `unsquashfs -o <offset>` to unpack only launcher and icon paths into a
+throwaway directory, rejecting any symlink that escapes the extracted root. on
+`install`/`update`, `unsquashfs -l` also inspects the squashfs listing passively
+and warns on stderr if the appimage bundles `libglib-2.0.so*` without
+`gio/modules` or `librsvg-2.so*` without `libpixbufloader*` (hinting a matching
+native `.tar.*` asset when the release ships one). the embedded `.desktop` is
+rewritten so `Exec`/`TryExec` point at the installed binary while preserving
+trailing field codes. icon discovery walks the extracted appimage or bundle
+directory with bounded recursion (skipping noise dirs like `node_modules`,
+`locales`, `docs`, `tests`, `.git`) and ranks candidates by name match
+(`<pkg>`/binary stem > `app_icon` > `icon` > `logo`), format (svg > png > xpm),
+standard freedesktop icon dirs, `NxN` size hint, and file size, falling back to
+`.DirIcon`. it is copied into `~/.local/share/icons/reap/<name>.<ext>` and the
+launcher's `Icon=` is set to that absolute path, which gnome loads and scales
+directly. this deliberately
 avoids the icon-theme machinery (size-matched directories, `index.theme`, an icon
 cache) -- an absolute-path icon needs none of it. the launcher is
 `reap-<name>.desktop` and `update-desktop-database` is refreshed. integration is
@@ -197,8 +222,21 @@ icon may need a shell reload to show.)
 
 xdg defaults, each overridable: binaries in `~/.local/bin` (or `REAP_BIN_DIR`),
 bundles in `$XDG_DATA_HOME/reap/bundles`, launchers in
-`$XDG_DATA_HOME/applications`, icons in `$XDG_DATA_HOME/icons/reap`, state in
-`$XDG_STATE_HOME/reap`.
+`$XDG_DATA_HOME/applications`, icons in `$XDG_DATA_HOME/icons/reap` (override
+data root with `--data-dir` / `REAP_DATA_DIR`), and state in
+`$XDG_STATE_HOME/reap/state.json` (override with `--state-dir` /
+`REAP_STATE_DIR`).
+
+to prevent test harnesses from leaking ephemeral installs into a real user's
+state or data directories, `config::guard_write` refuses state/data mutations
+when (1) `HOME` differs from the user's `/etc/passwd` home while an inherited
+`XDG_STATE_HOME` or `XDG_DATA_HOME` still resolves inside the passwd home
+(unless `--state-dir`/`REAP_STATE_DIR` or `--data-dir`/`REAP_DATA_DIR` is
+explicitly set), (2) a loopback url (`127.0.0.0/8`, `::1`, `localhost`,
+`*.localhost`) would be recorded in the default state db (unless
+`--allow-loopback` / `REAP_ALLOW_LOOPBACK=1` or a non-default state dir is
+used), or (3) a temporary-directory install destination would be recorded in
+the default state db.
 
 ## releases
 
@@ -210,8 +248,10 @@ that `Cargo.toml`'s version matches `${GITHUB_REF_NAME#v}`; a `build` matrix
 compiles a static binary natively on each arch (`x86_64-unknown-linux-musl` on
 an x86_64 runner, `aarch64-unknown-linux-musl` on an arm runner) with `--locked`
 and `--remap-path-prefix` and stages the stripped binary as
-`reap-<tag>-<target>`; a `publish` job writes a sorted `SHA256SUMS` file and
-creates or updates the github release with `gh`. `--version` and `USER_AGENT`
+`reap-<tag>-<target>`; a `publish` job checks out `.github/release-notes.md`,
+writes a sorted `SHA256SUMS` file, and creates or updates the github release
+with `gh` (prepending `.github/release-notes.md` above `--generate-notes`).
+`--version` and `USER_AGENT`
 use standard `CARGO_PKG_VERSION`, and `make bump` (`scripts/bump.py`, file-only
 with no git mutations, defaulting to `LEVEL=minor` or accepting
 `LEVEL=patch|minor|major` / `VERSION=X.Y.Z`) updates `Cargo.toml` and patches
@@ -238,6 +278,6 @@ so the e2e suite exercises the whole flow offline.
 clap (cli), serde/serde_json (state + api json), ureq (http), glob and regex
 (asset/tag matching), anyhow (errors). url encoding and date formatting are implemented
 locally to avoid extra dependencies. archive extraction, desktop integration, and js-rendered web pages shell out to
-system tools already expected on a linux desktop (`tar`, `unzip`, the appimage
-runtime, `update-desktop-database`, and optionally chromium/chrome) rather than
-adding crates.
+system tools already expected on a linux desktop (`tar`, `unzip`, `unsquashfs`
+from `squashfs-tools`, `update-desktop-database`, and optionally chromium/chrome)
+rather than adding crates.
